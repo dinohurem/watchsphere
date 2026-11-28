@@ -21,6 +21,7 @@ The pure helpers at the top are unit-tested in tests/test_market_stats.py.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from statistics import median as _median
@@ -312,13 +313,44 @@ def retail_breakdown(
     }
 
 
+def _text_key(l: Listing) -> Optional[str]:
+    """The dealer's line without spaces, emojis and punctuation: the same list reposted by several numbers
+    gives the same key."""
+    text = (l.extra or {}).get("text")
+    if not text:
+        return None
+    key = re.sub(r"[^0-9a-z]+", "", text.lower())
+    return key or None
+
+
+def _independent(target: Listing, peers: list[Listing]) -> list[Listing]:
+    """One offer per dealer text: copies of the same line posted by other numbers count once, and copies of
+    the target's own line do not count at all (three numbers posting '5726a blk 2026yr 63000usdt' are one
+    offer, not three that confirm each other)."""
+    own = _text_key(target)
+    out, seen = [], set()
+    for p in peers:
+        key = _text_key(p)
+        if key is not None:
+            if key == own:
+                continue
+            k = (key, round(p.price_usd or 0))
+            if k in seen:
+                continue
+            seen.add(k)
+        out.append(p)
+    return out
+
+
 def outlier_basis(target: Listing, peers: list[Listing]) -> Optional[tuple]:
     """The offers a listing is compared with: same condition, same year (≥2 others, ±25 %),
-    else the nearest year with ≥2 (±35 %). -> (basis_year, tolerance, [Listing]) or None."""
+    else the nearest year with ≥2 (±35 %). -> (basis_year, tolerance, [Listing]) or None.
+    An offer without a condition is compared with every offer of its WS code (any condition, Kenan
+    28 Nov 2026). Reposts of the same line by other numbers count once (``_independent``)."""
     cond = (target.condition or "").lower()
     others = [
-        p for p in peers
-        if p.id != target.id and (p.condition or "").lower() == cond and p.price_usd
+        p for p in _independent(target, peers)
+        if p.id != target.id and (not cond or (p.condition or "").lower() == cond) and p.price_usd
     ]
     by_year: dict[Optional[int], list[Listing]] = {}
     for p in others:
@@ -405,6 +437,7 @@ def listing_from_order(o, rates: dict[str, float]) -> Listing:
         excluded=bool(get("excluded_from_median")),
         active=(status or "active") == "active",
         expired=status == "expired",
+        extra={"text": get("source_text")} if get("source_text") else {},
     )
 
 
