@@ -46,7 +46,9 @@ VALID_CONDITIONS = {"Unworn", "Used", None}
 _NUM_RE = re.compile(r"(\d[\d.,]*)(?:([kKmM万])(?!a[ry]\b))?")
 _CURRENCY_BEFORE = re.compile(r"(?:hk\$|hkd|usdt|usd|eur|aed|chf|gbp|cny|rmb|sgd|jpy|[$€£¥])\s*$", re.I)
 _YEAR4 = re.compile(r"(?<![A-Za-z0-9$€£¥])(?<!\d[.,])((?:19|20)\d{2})(?![\d]|\s*[kKmM](?![a-zA-Z])|[.,]\d)"
-                    r"|(?<![\d])((?:19|20)\d{2})[yY](?![A-Za-z])")
+                    r"|(?<![\d])((?:19|20)\d{2})[yY](?![A-Za-z])"
+                    # "50TH2022": an anniversary edition glued to its year
+                    r"|(?<=\d(?:st|nd|rd|th|ST|ND|RD|TH))((?:19|20)\d{2})(?!\d)")
 _DEDUCT = re.compile(r"(?<![\w.,/])-\s*(\d{1,2}(?:\.\d)?)(?![\d.,%/])|(?<![\d.,])(\d{1,2}(?:\.\d)?)\s*(links?\b|off\b)", re.I)
 _YEAR2_Y = re.compile(r"(?<![\d.,])(\d{2})\s*[yY](?![a-zA-Z])")
 _YEAR_APOS = re.compile(r"['’](\d{2})(?!\d)")
@@ -108,7 +110,7 @@ def written_years(line: str) -> set[int]:
     """Explicit years in the line, in every notation the dealers use (2026New, 22y, N8/26, 11/2020)."""
     years: set[int] = set()
     for m in _YEAR4.finditer(line or ""):
-        years.add(int(m.group(1) or m.group(2)))
+        years.add(int(m.group(1) or m.group(2) or m.group(3)))
     for m in _YEAR2_Y.finditer(line or ""):
         years.add(2000 + int(m.group(1)))
     for m in _YEAR_APOS.finditer(line or ""):
@@ -331,7 +333,7 @@ def check_year(order: dict, text: str, lines: list[str]) -> list[dict]:
     price = order.get("price")
     years = set()
     for m in _YEAR4.finditer(target):
-        y = int(m.group(1) or m.group(2))
+        y = int(m.group(1) or m.group(2) or m.group(3))
         if price and _close(float(y), price, 0.0001):
             continue
         years.add(y)

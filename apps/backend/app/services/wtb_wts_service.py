@@ -3215,7 +3215,9 @@ _REFLIKE_RE = re.compile(
     r"(?<![\w$])(?=[\w./\-]*\d[\w./\-]*\d[\w./\-]*\d)(?=[\w./\-]*[A-Za-z])[A-Za-z0-9][\w./\-]{4,}|(?<![\d.+])\d{8,}(?![\d.])")
 _NOT_REF_TOKEN_RE = re.compile(
     r"^(?:(?:hk\$?|hkd|usdt?|usd|eur|aed|chf|sgd|rmb|cny)?[\d.,]+(?:k|m)?(?:hkd|usdt?|usd|eur|aed|rmb|cny|u)?"
-    r"|[nw]\d{1,2}(?:[/.\-]\d{2,4})?|\d{2,4}(?:y|yr|yrs)|\d{1,2}[/.\-]\d{2,4})$", re.I)
+    r"|[nw]\d{1,2}(?:[/.\-]\d{2,4})?|\d{2,4}(?:y|yr|yrs)|\d{1,2}[/.\-]\d{2,4}"
+    # "Mar-2026", "Sept.2025" (a date) and "50TH2022" (an anniversary edition and its year)
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*[/.\-]?\d{2,4}|\d{1,3}(?:st|nd|rd|th)\d{0,4})$", re.I)
 
 
 def _has_reflike_token(line: str) -> bool:
@@ -3274,6 +3276,36 @@ def _watch_price_pairs(lines: list[str], ref_lines: dict) -> Optional[list[str]]
     first = min(i for i in used)
     context = [l for i, l in enumerate(lines[:first]) if not _line_has_price(l)]
     return ["\n".join(context + p) for p in pairs]
+
+
+def _refs_then_prices(lines: list[str], ref_lines: dict) -> Optional[tuple[str, list[str]]]:
+    """References first, prices after (Kenan, 28 Nov 2026):
+        15551ST.ZZ.1356ST.06
+        15551ST.ZZ.1356ST.04
+        205,000 Aed
+        255,000 aed
+        New 2026
+    Two or more reference lines without a price, directly followed by the price lines (no reference on them).
+    The same number of references and prices: matched in order (1st reference = 1st price, ...), the other
+    lines ("New 2026", a header) belong to every offer. A different number: ("review", one text per reference
+    without any price) - never guessed."""
+    refs = sorted(ref_lines)
+    if len(refs) < 2 or refs != list(range(refs[0], refs[0] + len(refs))):
+        return None
+    if any(_line_has_price(lines[i]) for i in refs):
+        return None
+    priced = [i for i, l in enumerate(lines) if i not in ref_lines and _line_has_price(l)]
+    end = refs[-1]
+    if not priced or priced != list(range(end + 1, end + 1 + len(priced))):
+        return None
+    if any(_has_reflike_token(lines[i]) for i in priced):
+        return None
+    taken = set(refs) | set(priced)
+    before = [l for i, l in enumerate(lines) if i not in taken and i < refs[0]]
+    after = [l for i, l in enumerate(lines) if i not in taken and i > end]
+    if len(priced) != len(refs):
+        return "review", ["\n".join(before + [lines[r]] + after) for r in refs]
+    return "blocks", ["\n".join(before + [lines[r], lines[p]] + after) for r, p in zip(refs, priced)]
 
 
 def _block_list_offers(content: str, watch_index: dict) -> Optional[list[str]]:
@@ -3345,6 +3377,9 @@ def split_message_into_listings(content: str, watch_index: dict) -> tuple[str, l
     block_offers = _block_list_offers(content, watch_index)
     if block_offers:
         return "blocks", block_offers
+    in_order = _refs_then_prices(lines, ref_lines)
+    if in_order:
+        return in_order
     pairs = _watch_price_pairs(lines, ref_lines)
     if pairs:
         return "blocks", pairs
@@ -3506,6 +3541,11 @@ def _read_line_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> Dat
 
     def blank(m):
         g, after = m.group(0), text[m.end():]
+        # "4400000 hkd 2022" / "$1,100,000hkd 2024": the amount came first, so the number behind the currency
+        # is the year, not a price (parser audit, Nov 2026)
+        cy = re.fullmatch(r"([a-z]{3,4}[ \t]*:?[ \t]*)((?:19|20)\d\d)", g, re.I)
+        if cy and re.search(r"\d[\d,.]*[ \t]?[kKmM]?[ \t]*$", text[:m.start()]) and not after[:1].isdigit():
+            return " " * len(cy.group(1)) + cy.group(2)
         # "hkd 11/2026": the price pattern must not eat the month of a date behind the price
         if re.search(r"(?<![\d.,])(?:\d{1,2}|20[0-2]\d)$", g) and re.match(r"[/.\-]\d", after):
             return g
@@ -3704,13 +3744,13 @@ def _route_listing(
     buckets: dict, ctx: dict, scope: str, matches: list[dict], diag: dict, *,
     line_level: bool, extracted_ref: Optional[str], brand_hint: Optional[str],
     section_condition: Optional[str] = None, fuzzy_score: Optional[int] = None,
-    location_text: Optional[str] = None, extra_remarks: str = "",
+    location_text: Optional[str] = None, extra_remarks: str = "", force_review: str = "",
 ) -> None:
     """Put one listing into its bucket: matched, needs_review, not_in_database,
-    aftermarket or discarded."""
+    aftermarket or discarded. ``force_review``: a reason that always sends it to review."""
     mode = ctx["mode"]
     watch_index = ctx["watch_index"]
-    review: list[str] = []
+    review: list[str] = [force_review] if force_review else []
     if not ctx["phone"]:
         review.append("No phone number (contact name used)")
 
@@ -4223,12 +4263,14 @@ def _process_messages_sync(
                                  ref_year=ref_year, phone=phone, sender_country=sender_country,
                                  ctx=sctx, buckets=buckets)
             else:
+                force = (f"{len(texts)} references and a different number of prices: which price belongs "
+                         f"to which watch is not clear") if kind == "review" else ""
                 for text in texts:
                     brand_hint = detect_brand_from_content(text) or detect_brand_from_content(section)
                     matches, diag, fuzzy_score, extracted = _match_listing_text(text, watch_index, brand_hint)
                     _route_listing(buckets, sctx, text, matches, diag, line_level=False, extracted_ref=extracted,
                                    brand_hint=brand_hint, fuzzy_score=fuzzy_score,
-                                   location_text=section if len(texts) == 1 else text)
+                                   location_text=section if len(texts) == 1 else text, force_review=force)
 
         # A photo belongs to a listing only when the message holds exactly one watch.
         new_rows = [r for k in ("matched", "needs_review", "not_in_database", "aftermarket")
@@ -4973,7 +5015,8 @@ async def process_generation(
             for offset in [0] + [o for k in range(1, 11) for o in (k, -k)]:
                 by_dealer: dict[str, list[float]] = {}
                 for p_cond, p_year, p_hkd, dealer in rows:
-                    if p_cond == cond and p_year == year + offset:
+                    # no condition stated: every condition counts (same rule as price_flags)
+                    if (not cond or p_cond == cond) and p_year == year + offset:
                         by_dealer.setdefault(dealer, []).append(p_hkd)
                 med = _basis(by_dealer)
                 if med:
