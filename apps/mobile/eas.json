@@ -32,7 +32,7 @@
     "production": {
       "ios": {
         "resourceClass": "m-medium",
-        "image": "latest"
+        "image": "sdk-55"
       },
       "android": {
         "buildType": "app-bundle",
