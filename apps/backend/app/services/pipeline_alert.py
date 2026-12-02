@@ -45,11 +45,33 @@ async def pipeline_status(now: Optional[datetime] = None, hours: Optional[float]
         pause = None
         logger.warning("pipeline status: pause check failed: %s", exc)
 
+    last_upload = await uploads.find_one({}, {"received_at": 1}, sort=[("received_at", -1)])
+    last_done = await uploads.find_one({"status": UploadStatus.DONE.value, "processed_at": {"$ne": None}},
+                                       {"processed_at": 1}, sort=[("processed_at", -1)])
+    newest_msg = await uploads.find_one({"status": UploadStatus.DONE.value, "processed_to": {"$ne": None}},
+                                        {"processed_to": 1}, sort=[("processed_to", -1)])
+    try:
+        db_mib = round(await pipeline.database_size_mib())
+    except Exception:
+        db_mib = None
+
     return {
         "now": now,
         "paused": pause,
         "uploads_in_window": await uploads.count_documents({"received_at": {"$gte": window_start}}),
         "waiting_uploads": await uploads.count_documents(waiting),
+        "waiting_live": await uploads.count_documents({**waiting, "backfill": {"$ne": True}}),
+        "waiting_backfill": await uploads.count_documents({**waiting, "backfill": True}),
+        "processing_uploads": await uploads.count_documents({"status": UploadStatus.PROCESSING.value}),
+        "processed_last_hour": await uploads.count_documents({"processed_at": {"$gte": now - timedelta(hours=1)}}),
+        "received_last_hour": await uploads.count_documents({"received_at": {"$gte": now - timedelta(hours=1)}}),
+        "last_upload_at": last_upload.get("received_at") if last_upload else None,
+        "last_processed_at": last_done.get("processed_at") if last_done else None,
+        "newest_processed_message_at": newest_msg.get("processed_to") if newest_msg else None,
+        "workers": settings.PIPELINE_WORKERS,
+        "database_mib": db_mib,
+        "pause_limit_mib": settings.PIPELINE_PAUSE_DATA_MB,
+        "no_upload_hours": settings.PIPELINE_NO_UPLOAD_ALERT_HOURS,
         "oldest_waiting_since": oldest.get("received_at") if oldest else None,
         "oldest_waiting_note": (oldest or {}).get("error"),
         "failed_uploads_in_window": await uploads.count_documents(
@@ -59,8 +81,19 @@ async def pipeline_status(now: Optional[datetime] = None, hours: Optional[float]
     }
 
 
+def no_uploads(status: dict[str, Any]) -> bool:
+    """The Mac mini stopped sending: no export for ``PIPELINE_NO_UPLOAD_ALERT_HOURS``.
+    28 Nov - 2 Dec 2026 nothing arrived for 4.5 days and no alert fired."""
+    hours = status.get("no_upload_hours")
+    last = status.get("last_upload_at")
+    return bool(hours) and last is not None and status["now"] - last > timedelta(hours=hours)
+
+
 def is_stalled(status: dict[str, Any]) -> bool:
-    """Exports arrived in the window, but the newest imported order is older than the window."""
+    """No export for hours, or exports arrived in the window but the newest imported order
+    is older than the window."""
+    if no_uploads(status):
+        return True
     hours = status["window_hours"]
     if not hours or status["uploads_in_window"] == 0:
         return False
@@ -73,7 +106,11 @@ def alert_lines(status: dict[str, Any]) -> list[str]:
     def ts(value):
         return value.strftime("%d %b %Y, %H:%M UTC") if value else "never"
 
-    lines = [
+    lines = []
+    if no_uploads(status):
+        lines.append(f"No export received from the Mac mini since {ts(status['last_upload_at'])}. "
+                     "Check that the Mac mini is on and the export job runs.")
+    lines += [
         f"Exports received in the last {status['window_hours']:g} h: {status['uploads_in_window']}",
         f"Newest order created: {ts(status['last_order_at'])}",
         f"Uploads waiting to be processed: {status['waiting_uploads']}"
@@ -96,9 +133,9 @@ async def _send(lines: list[str]) -> int:
     from app.services.pipeline import report_recipients
 
     link = f"{settings.WEB_APP_URL.rstrip('/')}/admin/approval"
-    text = "WatchSphere: no new orders although exports keep arriving\n\n" + "\n".join(lines) + f"\n\n{link}\n"
+    text = "WatchSphere: the pipeline is stuck\n\n" + "\n".join(lines) + f"\n\n{link}\n"
     html = email_service._get_email_template(
-        "<h2 style=\"margin:0 0 16px\">No new orders although exports keep arriving</h2><ul>"
+        "<h2 style=\"margin:0 0 16px\">The WatchSphere pipeline is stuck</h2><ul>"
         + "".join(f"<li>{line}</li>" for line in lines)
         + "</ul>"
     )
