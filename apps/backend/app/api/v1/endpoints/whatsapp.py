@@ -983,11 +983,11 @@ async def import_order_rows(
         eo.price_approved = False  # an approved price was approved for the old amount
         if not eo.first_seen_at:
             eo.first_seen_at = posted
-        if was_held:
-            # New price on a held offer: check again, fine now -> visible, else new flag.
-            from app.services import price_flags
+        # New price (held or active offer): the same check as a new offer; fine -> visible,
+        # else held on the Approval page with the new flag.
+        from app.services import price_flags
 
-            await price_flags.recheck_held(eo, fx_rates)
+        await price_flags.recheck_held(eo, fx_rates)
         await eo.save()
         refreshed_count += 1
         refreshed_ids.append(str(eo.id))
