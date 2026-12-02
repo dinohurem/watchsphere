@@ -97,6 +97,8 @@ class Settings(BaseSettings):
     PIPELINE_STALL_ALERT_HOURS: float = 2
     # While it stays stalled, repeat the email at most this often.
     PIPELINE_STALL_ALERT_REPEAT_HOURS: float = 6
+    # Also alert when no export arrived for this many hours (the Mac mini stopped sending).
+    PIPELINE_NO_UPLOAD_ALERT_HOURS: float = 3
     # Uploads processed at the same time (never two of the same group). Each run
     # mostly waits on the AI models; the Mac mini sends ~65 hourly exports.
     PIPELINE_WORKERS: int = 3
@@ -117,6 +119,10 @@ class Settings(BaseSettings):
     OPENAI_REVIEW_MODEL: str = "gpt-6-sol"
     # Independent review passes per batch; a row counts as sure only when every pass agrees.
     AI_REVIEW_PASSES: int = 2
+    # Review batches in flight at once per upload (OpenAI rate limits are the ceiling). At 8,
+    # an export with 450 review rows took 4 rounds of slow gpt-6-sol calls and the queue fell
+    # behind the ~65 hourly exports (Dec 2026).
+    AI_REVIEW_CONCURRENCY: int = 16
     # Public web app URL, used for links in admin emails (approval page).
     WEB_APP_URL: str = "https://watchsphere.io"
 

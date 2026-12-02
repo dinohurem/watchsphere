@@ -88,11 +88,11 @@ async def test_recent_order_means_no_alert(db):
 
 
 @pytest.mark.asyncio
-async def test_no_uploads_means_no_alert(db):
-    """The Mac mini being off is not this alert's case: no exports, nothing expected."""
+async def test_a_quiet_spell_shorter_than_the_no_upload_limit_is_no_alert(db):
+    """No export in the last 2 h but one 2.5 h ago: below PIPELINE_NO_UPLOAD_ALERT_HOURS (3)."""
     _, sent = db
     await _order(NOW - timedelta(hours=30))
-    await _upload(NOW - timedelta(hours=5), status="done")
+    await _upload(NOW - timedelta(hours=2, minutes=30), status="done")
 
     assert (await pipeline_alert.check_and_alert(NOW))["stalled"] is False
     assert sent == []
@@ -130,3 +130,29 @@ async def test_disabled_with_zero_hours(db):
     await _upload(NOW - timedelta(minutes=30))
     status = await pipeline_alert.pipeline_status(NOW, hours=0)
     assert pipeline_alert.is_stalled(status) is False
+
+
+@pytest.mark.asyncio
+async def test_no_export_for_hours_alerts_even_without_waiting_uploads(db):
+    """28 Nov - 2 Dec 2026: the Mac mini sent nothing for 4.5 days and nobody was told."""
+    _, sent = db
+    await _order(NOW - timedelta(hours=5))
+    await _upload(NOW - timedelta(hours=5), status="done")
+
+    result = await pipeline_alert.check_and_alert(NOW)
+
+    assert result == {"stalled": True, "sent_to": 1}
+    assert "No export received from the Mac mini since" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_recent_export_is_not_a_missing_export(db):
+    _, sent = db
+    await _order(NOW - timedelta(minutes=10))
+    await _upload(NOW - timedelta(hours=1), status="done")
+
+    status = await pipeline_alert.pipeline_status(NOW)
+
+    assert pipeline_alert.no_uploads(status) is False
+    assert pipeline_alert.is_stalled(status) is False
+    assert status["last_upload_at"] == NOW - timedelta(hours=1)

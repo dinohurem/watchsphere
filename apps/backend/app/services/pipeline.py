@@ -1497,6 +1497,82 @@ async def send_daily_report() -> dict:
 STORAGE_CLEANUP_HOURS = 6
 GENERATOR_FILE_DAYS = 1      # generator CSV / rows files: read within minutes of a run
 UNUSED_IMAGE_HOURS = 6       # an approval image no item / order points to
+# Dec 2026: the database filled up (Flex, 5 GB) and processing paused for days. These grow
+# by ~150-200 MB a day and nothing ever removed them:
+EXTRACTED_LISTING_DAYS = 14  # parsed WhatsApp lines (extracted_watch_listings), ~120k a day
+REVIEW_IMAGE_DAYS = 10       # approval photos in MongoDB, unless an active order shows them
+REVIEW_ITEM_DAYS = 7         # Unsure / AI-decision rows nobody reviewed (or reposted) in a week
+
+
+async def _active_order_images(db) -> set[str]:
+    """Approval photos an active order still shows: through its review row or its source_image."""
+    from app.models.order import Order
+
+    keep: set[str] = set()
+    orders = Order.get_motor_collection()
+    order_ids: dict[str, set[str]] = {}
+    async for it in db["pipeline_items"].find({"image_id": {"$nin": [None, ""]}, "order_id": {"$nin": [None, ""]}},
+                                               {"image_id": 1, "order_id": 1}):
+        order_ids.setdefault(str(it["order_id"]), set()).add(str(it["image_id"]))
+    ids = [ObjectId(i) for i in order_ids if ObjectId.is_valid(i)]
+    for i in range(0, len(ids), 5000):
+        async for o in orders.find({"_id": {"$in": ids[i:i + 5000]}, "status": "active"}, {"_id": 1}):
+            keep.update(order_ids.get(str(o["_id"]), ()))
+    async for o in orders.find({"status": "active", "source_image": {"$nin": [None, ""]}}, {"source_image": 1}):
+        keep.update(re.findall(r"[0-9a-f]{24}", str(o["source_image"])))
+    return keep
+
+
+async def retention_cleanup(now: Optional[datetime] = None) -> dict:
+    """Deletes only, never orders or price history:
+
+    - ``extracted_watch_listings`` older than ``EXTRACTED_LISTING_DAYS``;
+    - pending Unsure / AI-decision rows not seen for ``REVIEW_ITEM_DAYS`` (an AI decision's
+      order stays, only the row to confirm it goes);
+    - approval photos in MongoDB older than ``REVIEW_IMAGE_DAYS``, except those of active orders.
+    """
+    from app.models.order import Order
+    from app.models.pipeline import PipelineItem, ReviewKind, ReviewStatus
+
+    now = now or datetime.utcnow()
+    db = Order.get_motor_collection().database
+    out = {"extracted_listings": 0, "review_items": 0, "review_images": 0}
+
+    cutoff = ObjectId.from_datetime(now - timedelta(days=EXTRACTED_LISTING_DAYS))
+    while True:  # in batches: one huge delete_many holds the cluster for minutes
+        docs = await db["extracted_watch_listings"].find({"_id": {"$lt": cutoff}}, {"_id": 1}).limit(10000).to_list(None)
+        if not docs:
+            break
+        out["extracted_listings"] += (await db["extracted_watch_listings"].delete_many(
+            {"_id": {"$in": [d["_id"] for d in docs]}})).deleted_count
+
+    item_cut = now - timedelta(days=REVIEW_ITEM_DAYS)
+    stale, images = await _delete_items({
+        "kind": {"$in": [ReviewKind.UNSURE.value, ReviewKind.AI_DECISION.value]},
+        "status": ReviewStatus.PENDING.value,
+        "$or": [{"last_seen_at": {"$lt": item_cut}},
+                {"last_seen_at": None, "created_at": {"$lt": item_cut}}],
+    })
+    out["review_items"] = stale
+    if images:
+        await _delete_unused_images(images)
+
+    keep = await _active_order_images(db)
+    old = [str(f["_id"]) async for f in db[f"{IMAGE_BUCKET}.files"].find(
+        {"uploadDate": {"$lt": now - timedelta(days=REVIEW_IMAGE_DAYS)}}, {"_id": 1})]
+    drop = [i for i in old if i not in keep]
+    for image_id in drop:
+        try:
+            await _delete(IMAGE_BUCKET, image_id)
+            out["review_images"] += 1
+        except Exception as exc:
+            logger.warning("pipeline: could not delete image %s: %s", image_id, exc)
+    for i in range(0, len(drop), 5000):  # rows keep their text, the photo link goes
+        await PipelineItem.get_motor_collection().update_many(
+            {"image_id": {"$in": drop[i:i + 5000]}}, {"$set": {"image_id": None}})
+    if any(out.values()):
+        logger.warning("pipeline: retention removed %s", out)
+    return out
 
 
 async def storage_cleanup() -> dict:
@@ -1509,6 +1585,10 @@ async def storage_cleanup() -> dict:
     db = Order.get_motor_collection().database
     now = datetime.utcnow()
     out = {"generator_files": 0, "images": 0, "upload_files": 0}
+    try:
+        out.update(await retention_cleanup(now))
+    except Exception as exc:
+        logger.error("pipeline: retention cleanup failed: %s", str(exc)[:300])
 
     gen = _bucket("wtb_wts_files")
     async for f in db["wtb_wts_files.files"].find(

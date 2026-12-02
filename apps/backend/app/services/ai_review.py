@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import random
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -25,7 +26,7 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 15
-REVIEW_CONCURRENCY = 8      # batches in flight at once
+REVIEW_CONCURRENCY = 8      # batches in flight at once when AI_REVIEW_CONCURRENCY is unset
 MAX_REVIEW_ROWS = 450       # per export; the rest goes to Unsure
 MAX_CANDIDATES = 3
 
@@ -99,6 +100,10 @@ def blocked_provider() -> Optional[str]:
     if usable and all(ai_credit.is_exhausted(p) for p in usable):
         return ai_credit.provider() or usable[0]
     return None
+
+
+def review_concurrency() -> int:
+    return max(1, int(settings.AI_REVIEW_CONCURRENCY or REVIEW_CONCURRENCY))
 
 
 def review_passes() -> int:
@@ -353,7 +358,8 @@ async def review_rows(items: list[dict]) -> dict[str, ReviewDecision]:
         results[item["id"]] = ReviewDecision(False, None, "Not reviewed by the AI: too many rows in one export")
     reviewable = reviewable[:MAX_REVIEW_ROWS]
     clients = make_clients()
-    gate = asyncio.Semaphore(REVIEW_CONCURRENCY)
+    gate = asyncio.Semaphore(review_concurrency())
+    started = time.monotonic()
 
     async def run(batch):
         async with gate:
@@ -362,4 +368,7 @@ async def review_rows(items: list[dict]) -> dict[str, ReviewDecision]:
     for part in await asyncio.gather(*(run(reviewable[i:i + BATCH_SIZE])
                                        for i in range(0, len(reviewable), BATCH_SIZE))):
         results.update(part)
+    sure = sum(1 for i in reviewable if results[i["id"]].sure)
+    logger.info("ai_review: %d row(s), %d sure, %d pass(es) in %.1fs", len(reviewable), sure,
+                review_passes(), time.monotonic() - started)
     return results

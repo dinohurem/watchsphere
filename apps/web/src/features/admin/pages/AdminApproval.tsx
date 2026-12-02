@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils'
 import { AuthImage, WatchSearch, WatchSummary, formatDate } from '../components/pricecheck/shared'
 import { AI_ACTIONS, BulkBar, UNSURE_ACTIONS, useSelection } from '../components/approval/BulkBar'
 import { ApprovalFilePanel } from '../components/approval/ApprovalFilePanel'
+import { PipelineStatusBox } from '../components/approval/PipelineStatusBox'
 import { SuspiciousPrices } from '../components/approval/SuspiciousPrices'
 import { DownloadCsvButton } from '../components/approval/csvDownload'
 import { NO_FILTERS, ReviewFilters, ReviewFilterValues } from '../components/approval/ReviewFilters'
@@ -630,6 +631,8 @@ export function AdminApproval() {
           <RefreshCw className="w-4 h-4" /> Refresh
         </button>
       </div>
+
+      <PipelineStatusBox />
 
       <ApprovalFilePanel onChanged={refresh} reloadKey={fileKey} />
 

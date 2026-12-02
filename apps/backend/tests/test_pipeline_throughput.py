@@ -22,10 +22,11 @@ async def test_review_batches_run_in_parallel_and_stop_at_the_cap(monkeypatch):
 
     monkeypatch.setattr(ai_review, "_review_batch", fake_batch)
     monkeypatch.setattr(ai_review, "is_enabled", lambda: True)
+    monkeypatch.setattr(ai_review.settings, "AI_REVIEW_CONCURRENCY", 5)
     items = [{"id": str(i), "text": f"5711 line {i}", "candidates": [{"ws_code": "5711/1A"}]} for i in range(1000)]
     out = await ai_review.review_rows(items)
     assert seen["rows"] == ai_review.MAX_REVIEW_ROWS
-    assert 1 < seen["max"] <= ai_review.REVIEW_CONCURRENCY
+    assert seen["max"] == 5
     assert sum(1 for d in out.values() if d.sure) == ai_review.MAX_REVIEW_ROWS
     assert "too many rows" in out["999"].reason and not out["999"].sure
 
