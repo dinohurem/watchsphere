@@ -269,3 +269,40 @@ def test_item_base_parses_iso_message_time():
     assert _parse_ts("not a date") is None and _parse_ts(None) is None
     row = {"WS-Code": "5811/1G", "_meta": {"timestamp": "2026-11-07T14:25:34"}}
     assert _item_base(row, "WTS", {})["message_at"] == datetime(2026, 11, 7, 14, 25, 34)
+
+
+@pytest.mark.asyncio
+async def test_route_rows_holds_rows_that_fail_the_same_line_check(route_db, monkeypatch):
+    from app.api.v1.endpoints import whatsapp
+    from app.models.order import Order
+    from app.models.pipeline import PipelineItem, ReviewKind
+    from app.models.user import User
+    from app.services import ai_review, pipeline
+
+    async def no_dispatch(ids, orders=None):
+        return 0
+
+    monkeypatch.setattr(whatsapp, "dispatch_new_listings_safe", no_dispatch)
+
+    async def ai_picks_meteorit(items):  # what the AI did on 27 Nov
+        return {i["id"]: ai_review.ReviewDecision(True, "126515LN Meteorit", "second watch") for i in items}
+
+    monkeypatch.setattr(ai_review, "review_rows", ai_picks_meteorit)
+    admin = User.model_construct(email="a@b.c", name="A", role="admin")
+    admin.id = "000000000000000000000001"
+
+    sundust = dict(_row(phone="+85284376445", price="465.000 HKD"), **{"WS-Code": ""})
+    sundust["_meta"] = {"source_text": "126505Sundust n11 $465000\n126515mete n11 $575000",
+                        "candidates": [{"ws_code": "126515LN Meteorit", "reference": "126515LN"}]}
+    ce = dict(_row(phone="+8613380706168", price="295.000 USD"), **{"WS-Code": "126334 Blue Jub"})
+    ce["_meta"] = {"source_text": "126334ce Black ceramic\n2023Year fullset\n295000 USDT",
+                   "candidates": [{"ws_code": "126334 Blue Jub", "reference": "126334BJ"}]}
+    stats = await pipeline.route_rows({"needs_review": [sundust], "matched_via_image": [ce]},
+                                      "WTS", {"group_name": "G", "run_id": "r1"}, {}, admin)
+
+    assert stats["new_order_ids"] == [] and await Order.find_all().count() == 0
+    unsure = await PipelineItem.find_one({"kind": ReviewKind.UNSURE.value})
+    assert unsure.reason == "Price stands on another watch's line"
+    new = await PipelineItem.find_one({"kind": ReviewKind.NOT_IN_DATABASE.value})
+    assert new.guessed_reference == "126334CE"
+    assert stats["same_line_held"] == 2

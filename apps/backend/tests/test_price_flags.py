@@ -451,3 +451,21 @@ async def test_approved_held_offer_goes_to_the_alerts_rejected_does_not(pdb, mon
     assert sent == [[str(o["plain"].id)]]
     await pdb.post("/approval/suspicious-prices/decide", json={"decision": "reject", "ids": [str(o["exp"].id)]})
     assert sent == [[str(o["plain"].id)]]
+
+
+@pytest.mark.asyncio
+async def test_repost_moving_an_active_offer_to_a_suspicious_price_holds_it(pdb):
+    """Kenan, 1 Dec 2026: the 25 % check ran only on new offers; a repost could move a visible
+    offer to any price."""
+    from app.models.order import Order, OrderStatus
+
+    for i in range(4):
+        await make_order(100_000 + i * 500, "USD", phone=f"+8521{i}")
+    res = await _import([_row("101.000 USD")])
+    o = await Order.get(res["new_order_ids"][0])
+    assert o.status == OrderStatus.ACTIVE
+
+    res = await _import([_row("70.000 USD")])  # same dealer and text, -30 %
+    o = await Order.get(o.id)
+    assert res["new_order_ids"] == [] and o.price == 70_000
+    assert o.status == OrderStatus.HELD and o.price_flag["cause"] == "real_outlier"

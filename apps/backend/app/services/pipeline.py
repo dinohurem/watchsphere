@@ -643,6 +643,138 @@ async def import_rows(rows: list[dict], admin, label: str, group_name: Optional[
         raise
 
 
+# --------------------------------------------------------------------------- #
+# Same-line checks after matching (Kenan, 1 Dec 2026)
+# --------------------------------------------------------------------------- #
+
+_NUM_RE = re.compile(r"(?<![\d.,])(\d{1,3}(?:[.,]\d{3})+(?!\d)|\d+(?:[.,]\d+)?)\s*(k|m|mil|mio)?(?![a-z])", re.I)
+_DIGITS_RE = re.compile(r"\d{3,}")
+
+
+def _numbers(text: str) -> list[float]:
+    """Price-like numbers in a line: "465,000", "$465000", "575k", "1.25M"."""
+    out = []
+    for raw, unit in _NUM_RE.findall(text or ""):
+        compact = raw
+        if re.fullmatch(r"\d{1,3}([.,]\d{3})+", compact):
+            value = float(re.sub(r"[.,]", "", compact))
+        else:
+            try:
+                value = float(compact.replace(",", "."))
+            except ValueError:
+                continue
+        unit = (unit or "").lower()
+        value *= 1_000 if unit == "k" else 1_000_000 if unit in ("m", "mil", "mio") else 1
+        out.append(value)
+    return out
+
+
+def _price_value(row: dict) -> Optional[float]:
+    nums = [n for n in _numbers(str(row.get("Preis") or row.get("Price") or "")) if n >= 100]
+    return nums[0] if nums else None
+
+
+def _ref_digits(reference: Optional[str]) -> Optional[str]:
+    m = _DIGITS_RE.search(reference or "")
+    return m.group(0) if m else None
+
+
+def _has_digits(line: str, digits: str) -> bool:
+    return re.search(rf"(?<!\d){digits}(?!\d)", line) is not None
+
+
+def price_on_other_line(text: Optional[str], reference: Optional[str], price: Optional[float]) -> bool:
+    """True when the row's price stands on another watch's line and the watch's own line has a
+    different price ("126505Sundust n11 $465000 / 126515mete n11 $575000" became a 465,000
+    Meteorit). Block lists (reference on one line, price below) never trigger it."""
+    digits = _ref_digits(reference)
+    if not text or not digits or not price:
+        return False
+    lines = [ln for ln in str(text).splitlines() if ln.strip()]
+
+    def other_prices(line: str) -> list[float]:
+        # The reference itself ("126515mete", "15416CD.OO.1225CD.01") is not a price, nor a year.
+        line = re.sub(r"[A-Za-z]*\d*[A-Za-z]*(?<!\d)" + digits + r"[\w./-]*", " ", line)
+        return [n for n in _numbers(line) if n >= 1000 and not 1900 <= n <= 2100]
+
+    def same(a: float, b: float) -> bool:
+        return abs(a - b) <= 0.005 * max(a, b)
+
+    own = [ln for ln in lines if _has_digits(ln, digits)]
+    if not own or any(any(same(n, price) for n in _numbers(ln)) for ln in own):
+        return False  # the price is on the watch's own line (or the watch is not on a line)
+    priced_elsewhere = any(any(same(n, price) for n in _numbers(ln)) for ln in lines if ln not in own)
+    own_has_other_price = any(other_prices(ln) for ln in own)
+    return priced_elsewhere and own_has_other_price
+
+
+_SUFFIX_RE = "(?<!\\d){digits}([a-z]{{1,3}})(?![a-z])"
+
+
+def _spelling(value) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
+
+def reference_letters_differ(text: Optional[str], reference: Optional[str],
+                             spellings: tuple = ()) -> Optional[str]:
+    """The reference as the dealer wrote it when its letter code differs from the matched watch
+    ("15416ce" matched to 15416CD), else None.
+
+    Dealers attach colour codes ("278288g", "116518yml", "126515cho"), so only a code of the same
+    length (2-3 letters) right after the digits counts, and never one the watch is known by
+    (WS code, reference, aliases in ``spellings``). On 32,864 live orders it flags none."""
+    m = re.match(r"\D*(\d{3,})([A-Za-z]{2,3})(?![A-Za-z])", reference or "")
+    if not text or not m:
+        return None
+    digits, letters = m.group(1), m.group(2).lower()
+    written = [w for w in re.findall(_SUFFIX_RE.format(digits=digits), str(text).lower())]
+    if not written or any(w.startswith(letters) or letters.startswith(w) for w in written):
+        return None
+    candidates = [w for w in written if len(w) == len(letters)]
+    known = [_spelling(x) for x in spellings if x]
+    for w in candidates:
+        if not any(k.startswith(digits + w) for k in known):
+            return f"{digits}{w.upper()}"
+    return None
+
+
+def _row_reference(row: dict, ws_code: Optional[str] = None) -> Optional[str]:
+    """The catalog reference of the watch the row was matched to."""
+    code = ws_code or row.get("WS-Code")
+    for c in row_meta(row).get("candidates") or []:
+        if c.get("ws_code") == code and c.get("reference"):
+            return c["reference"]
+    return code
+
+
+def same_line_check(row: dict, ws_code: Optional[str] = None,
+                    spellings: Optional[dict] = None) -> tuple[Optional[str], Optional[str]]:
+    """("unsure", reason) / ("new", written reference) / (None, None) for a matched row.
+    ``spellings``: ws_code → the watch's known spellings (WS code, reference, aliases)."""
+    text = row_source_text(row)
+    code = ws_code or row.get("WS-Code")
+    reference = _row_reference(row, ws_code)
+    written = reference_letters_differ(text, reference, tuple((spellings or {}).get(code, (code, reference))))
+    if written:
+        return "new", written
+    if price_on_other_line(text, reference, _price_value(row)):
+        return "unsure", "Price stands on another watch's line"
+    return None, None
+
+
+async def _watch_spellings(codes: set) -> dict:
+    from app.models.watch import Watch
+
+    out: dict = {}
+    codes = [c for c in codes if c]
+    if not codes:
+        return out
+    async for w in Watch.get_motor_collection().find({"ws_code": {"$in": codes}},
+                                                     {"ws_code": 1, "reference": 1, "aliases": 1}):
+        out[w["ws_code"]] = (w["ws_code"], w.get("reference"), *(w.get("aliases") or []))
+    return out
+
+
 async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media: dict, admin) -> dict:
     """Route one generator run's rows (spec §1.4–1.8). Returns stats + new order ids."""
     from app.models.pipeline import ReviewKind
@@ -664,11 +796,27 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
         }
         return r
 
-    auto = [tag(r, "exact") for r in buckets.get("matched", [])]
-    auto += [tag(r, "image") for r in buckets.get("matched_via_image", [])]
+    unsure_rows: list[dict] = []
+    new_watch_rows: list[dict] = []  # dealer wrote a reference the catalog lacks → New watches
+
+    matched_rows = list(buckets.get("matched", [])) + list(buckets.get("matched_via_image", []))
+    spellings = await _watch_spellings(
+        {r.get("WS-Code") for r in matched_rows}
+        | {c.get("ws_code") for r in buckets.get("needs_review", []) for c in row_meta(r).get("candidates") or []})
+
+    def passes_same_line(row: dict, ws_code: Optional[str] = None) -> bool:
+        verdict, detail = same_line_check(row, ws_code, spellings)
+        if verdict == "new":
+            new_watch_rows.append(dict(row, Referenz=detail,
+                                       _reason=f"{detail} written, matched {ws_code or row.get('WS-Code')}"))
+        elif verdict == "unsure":
+            unsure_rows.append(dict(row, _reason=detail))
+        return verdict is None
+
+    auto = [tag(r, "exact") for r in buckets.get("matched", []) if passes_same_line(r)]
+    auto += [tag(r, "image") for r in buckets.get("matched_via_image", []) if passes_same_line(r)]
 
     # needs_review → AI
-    unsure_rows: list[dict] = []
     review_input = []
     review_rows_by_id: dict[str, dict] = {}
     for i, row in enumerate(buckets.get("needs_review", [])):
@@ -688,6 +836,8 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
     for rid, row in review_rows_by_id.items():
         d = decisions.get(rid)
         if d and d.sure and d.ws_code:
+            if not passes_same_line(row, d.ws_code):
+                continue
             r = dict(row)
             r["WS-Code"] = d.ws_code
             image_id = await _save_image(media, row_meta(row).get("image_file"), img_cache)
@@ -749,7 +899,10 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
     stats["ai_decisions"] = ai_items
     stats["unsure"] = await _create_items(ReviewKind.UNSURE, unsure_rows, mode, ctx, media, img_cache)
     stats["not_in_database"] = await _create_items(
-        ReviewKind.NOT_IN_DATABASE, buckets.get("not_in_database", []), mode, ctx, media, img_cache)
+        ReviewKind.NOT_IN_DATABASE, list(buckets.get("not_in_database", [])) + new_watch_rows,
+        mode, ctx, media, img_cache)
+    stats["same_line_held"] = len(new_watch_rows) + sum(
+        1 for r in unsure_rows if r.get("_reason") == "Price stands on another watch's line")
     stats["discarded"] = await _create_items(ReviewKind.DISCARDED, discarded, mode, ctx, media, img_cache)
     stats["discarded"] += await _create_items(ReviewKind.DISCARDED, aftermarket, mode, ctx, media, img_cache)
     stats["discarded"] += await _create_items(ReviewKind.DISCARDED, guard_rejected, mode, ctx, media, img_cache)

@@ -246,13 +246,17 @@ async def check_new_orders(orders: List[Order], rates: Optional[dict] = None) ->
 
 
 async def recheck_held(order: Order, rates: Optional[dict] = None) -> None:
-    """A held offer got a new price from a repost: check again; fine now -> visible, else new flag."""
+    """An offer got a new price from a repost (held or active): check again against the other
+    active offers; fine -> visible, else held with the new flag. Before Dec 2026 only held
+    offers were checked, so a repost could move an active offer to any price."""
     if rates is None:
         rates = await fx.load_rates()
     if not _is_checkable(order):
         return
     l = ms.listing_from_order(order, rates)
-    pool = ms.median_eligible((await _active_pools([l.ws_code], rates)).get(l.ws_code, []))
+    own = str(order.id) if getattr(order, "id", None) else None
+    pool = ms.median_eligible([p for p in (await _active_pools([l.ws_code], rates)).get(l.ws_code, [])
+                               if p.id != own])  # not compared with its own old price
     flag = classify(l, pool, rates)
     if flag:
         order.status = OrderStatus.HELD
