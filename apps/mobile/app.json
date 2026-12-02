@@ -15,7 +15,7 @@
       "**/*"
     ],
     "ios": {
-      "buildNumber": "47",
+      "buildNumber": "48",
       "supportsTablet": false,
       "bundleIdentifier": "com.watchsphere.watchsphere",
       "infoPlist": {
