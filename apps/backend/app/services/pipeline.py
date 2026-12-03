@@ -1085,15 +1085,20 @@ async def _drain_received() -> None:
 
     seen: set[str] = set()  # each upload is tried once per drain; never spin on one
     state = {"paused": None}
+    # One worker picks at a time and marks its upload taken before the next one asks. Without this
+    # all workers got the same upload and waited on its group lock for the whole run: 8 workers
+    # processed 1-3 uploads at a time (Dec 2026).
+    picking = asyncio.Lock()
 
     async def worker() -> None:
         while state["paused"] is None:
-            upload = await _next_upload(seen)
-            if upload is None:
-                return
-            upload_id = str(upload.id)
-            seen.add(upload_id)
-            _active_groups.add(upload.group_name)
+            async with picking:
+                upload = await _next_upload(seen)
+                if upload is None:
+                    return
+                upload_id = str(upload.id)
+                seen.add(upload_id)
+                _active_groups.add(upload.group_name)
             try:
                 result = await process_upload(upload_id)
             except Exception as exc:  # process_upload records failures itself; this is the DB going away
@@ -1371,6 +1376,9 @@ async def recover_interrupted_uploads(delay: float = RECOVERY_DELAY_SECONDS) -> 
 
     if delay:
         await asyncio.sleep(delay)
+    # Waiting uploads start now: the cleanups below took 15-30 min and nothing was processed
+    # meanwhile (Dec 2026). Uploads a stopped instance left "processing" follow after them.
+    kick_processing()
     # Before the worker starts adding items: collapse reposted review items
     # (delete-only first, so it also frees space while writes are blocked).
     try:
