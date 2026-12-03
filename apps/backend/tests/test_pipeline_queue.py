@@ -260,7 +260,10 @@ async def test_recovery_retries_until_writes_work(upload_db, fake_processing, mo
     await _upload("interrupted", 5, status="processing", attempts=1)
     assert await pipeline.recover_interrupted_uploads(delay=0) == {"requeued": 1, "failed": 0}
     assert calls["n"] == 3
-    await pipeline._drain_task
+    # The queue already started before recovery (startup kick); its follow-up round takes the requeued upload.
+    for _ in range(5):
+        await pipeline._drain_task
+        await asyncio.sleep(0)
     assert fake_processing["order"] == ["interrupted"]
 
 
@@ -299,3 +302,26 @@ async def test_backfills_run_newest_first_after_live(upload_db, fake_processing,
     pipeline.kick_processing()
     await pipeline._drain_task
     assert fake_processing["order"] == ["live-older", "live-newer", "yesterday", "last-week"]
+
+
+@pytest.mark.asyncio
+async def test_workers_pick_different_uploads(upload_db, fake_processing, monkeypatch):
+    """Dec 2026: all workers asked for the next upload at once, got the same one and waited on its
+    group lock for the whole run; 8 workers processed 1-3 uploads at a time."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PIPELINE_WORKERS", 4)
+    real = pipeline._next_upload
+
+    async def slow_next(seen):  # a real database evaluates the query, the answer arrives later
+        found = await real(seen)
+        await asyncio.sleep(0.001)
+        return found
+
+    monkeypatch.setattr(pipeline, "_next_upload", slow_next)
+    for i in range(8):
+        await _upload(f"G{i}", 20 - i)
+    pipeline.kick_processing()
+    await pipeline._drain_task
+    assert fake_processing["max_running"] == 4
+    assert sorted(fake_processing["order"]) == sorted(f"G{i}" for i in range(8))
