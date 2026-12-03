@@ -1265,6 +1265,8 @@ export default function WatchDetailsScreen() {
           if (!dateStr) return '-';
           // Bare 4-digit year (e.g., "2022") — show as-is (no month fabrication)
           if (/^\d{4}\+?$/.test(dateStr)) return dateStr;
+          // Year range ("2019-2021"): new Date() read it as a date and showed "05/87"
+          if (/^\d{4}\s*[-–/]\s*\d{4}\+?$/.test(dateStr)) return dateStr.replace('-', '–');
           // MM.DD.YY format from backend
           const parts = dateStr.split('.');
           if (parts.length === 3) {

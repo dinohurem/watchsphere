@@ -462,7 +462,9 @@ async def get_order_book(
         # bug where dateless listings displayed the export month).
         year_raw = getattr(order, 'year_raw', None)
         if year_raw:
-            date_str = year_raw
+            # A year range goes out with an en dash: app builds up to 48 pass "2019-2021" to
+            # new Date() and showed it as "05/87" (Dec 2026).
+            date_str = re_mod.sub(r"^(\d{4})\s*[-/]\s*(\d{4})", r"\1–\2", year_raw)
         elif order.year:
             short_year = order.year % 100
             if order.watch_month:
