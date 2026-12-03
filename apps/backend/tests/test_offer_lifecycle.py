@@ -267,3 +267,44 @@ async def test_other_year_in_a_repost_does_not_overwrite_the_existing_offer(odb)
     ], guard=False)
     assert len(res["new_order_ids"]) == 1
     assert sorted((o.year, o.price) for o in await Order.find_all().to_list()) == [(2020, 425000), (2024, 510000)]
+
+
+# --- only the offers of the import's WS codes are loaded (Dec 2026) -------------
+
+@pytest.mark.asyncio
+async def test_repost_finds_offer_stored_with_other_casing(odb):
+    from app.models.order import Order
+
+    first = await _run([_row(ws="126710BLNR Jub", text="126710BLNR jub 120k hkd", price="120.000 HKD")])
+    o = await Order.get(first["new_order_ids"][0])
+    o.ws_code = "126710blnr JUB "  # an older spelling of the same code
+    await o.save()
+    res = await _run([_row(ws="126710BLNR Jub", text="126710BLNR jub 120k hkd", price="120.000 HKD",
+                           posted="21.11.26 09:00:00")])
+    assert res["new_order_ids"] == [] and res["refreshed_order_ids"] == [str(o.id)]
+
+
+@pytest.mark.asyncio
+async def test_import_loads_only_offers_of_its_ws_codes(odb, monkeypatch):
+    from app.models.order import Order
+
+    await _run([_row(ws="126710BLNR Jub", text="126710BLNR jub 120k hkd", price="120.000 HKD")])
+    await _run([_row(phone="+85299999999")])  # an offer of the code imported below
+    loaded: list[str] = []
+    real_find = Order.find
+
+    def spy(*args, **kwargs):
+        query = real_find(*args, **kwargs)
+        real_to_list = query.to_list
+
+        async def to_list(*a, **k):
+            docs = await real_to_list(*a, **k)
+            loaded.extend(d.ws_code for d in docs)
+            return docs
+
+        query.to_list = to_list
+        return query
+
+    monkeypatch.setattr(Order, "find", spy)
+    await _run([_row(posted="21.11.26 09:00:00")])
+    assert loaded and set(loaded) <= {"126610LN"}
