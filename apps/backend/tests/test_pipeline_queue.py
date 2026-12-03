@@ -11,6 +11,14 @@ import pytest_asyncio
 from app.services import pipeline
 
 
+@pytest_asyncio.fixture(autouse=True)
+async def _stop_sweep():
+    yield
+    if pipeline._sweep_task and not pipeline._sweep_task.done():
+        pipeline._sweep_task.cancel()
+    pipeline._sweep_task = None
+
+
 @pytest_asyncio.fixture
 async def upload_db():
     from beanie import init_beanie
@@ -325,3 +333,77 @@ async def test_workers_pick_different_uploads(upload_db, fake_processing, monkey
     await pipeline._drain_task
     assert fake_processing["max_running"] == 4
     assert sorted(fake_processing["order"]) == sorted(f"G{i}" for i in range(8))
+
+
+# --- abandoned uploads (deploy overlap, Dec 2026) ----------------------------------
+
+async def _processing(group, heartbeat_minutes_ago):
+    from app.models.pipeline import PipelineUpload
+
+    up = await _upload(group, 30, status="processing", attempts=1)
+    if heartbeat_minutes_ago is not None:
+        up.heartbeat_at = datetime.utcnow() - timedelta(minutes=heartbeat_minutes_ago)
+        await up.save()
+    return up
+
+
+@pytest.mark.asyncio
+async def test_recovery_leaves_uploads_with_a_fresh_heartbeat_alone(upload_db, monkeypatch):
+    """The old instance of a deploy is still running these: requeueing them would run them twice."""
+    from app.models.pipeline import PipelineUpload, UploadStatus
+
+    monkeypatch.setattr(pipeline, "kick_processing", lambda: None)
+    alive = await _processing("alive", 1)
+    gone = await _processing("gone", 11)
+    legacy = await _processing("legacy", None)  # claimed by code without heartbeats
+    out = await pipeline._recover(PipelineUpload, UploadStatus)
+    assert out == {"requeued": 2, "failed": 0}
+    assert (await PipelineUpload.get(alive.id)).status == UploadStatus.PROCESSING
+    assert (await PipelineUpload.get(gone.id)).status == UploadStatus.RECEIVED
+    assert (await PipelineUpload.get(legacy.id)).status == UploadStatus.RECEIVED
+
+
+@pytest.mark.asyncio
+async def test_sweep_requeues_uploads_whose_instance_stopped_later(upload_db, monkeypatch):
+    """At startup the old instance was alive; minutes later it stopped and its uploads go back."""
+    from app.models.pipeline import PipelineUpload, UploadStatus
+
+    monkeypatch.setattr(pipeline, "kick_processing", lambda: None)
+    monkeypatch.setattr(pipeline, "STALE_SWEEP_SECONDS", 0.01)
+    up = await _processing("old-instance", 1)
+    await pipeline._recover(PipelineUpload, UploadStatus)
+    assert (await PipelineUpload.get(up.id)).status == UploadStatus.PROCESSING
+    up.heartbeat_at = datetime.utcnow() - timedelta(minutes=11)  # its heartbeats stopped
+    await up.save()
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if (await PipelineUpload.get(up.id)).status == UploadStatus.RECEIVED:
+            break
+    assert (await PipelineUpload.get(up.id)).status == UploadStatus.RECEIVED
+
+
+@pytest.mark.asyncio
+async def test_running_upload_keeps_its_heartbeat_fresh(upload_db, monkeypatch):
+    from app.models.pipeline import PipelineUpload
+
+    monkeypatch.setattr(pipeline, "HEARTBEAT_SECONDS", 0.01)
+    beats = []
+
+    async def slow(upload):
+        for _ in range(5):
+            await asyncio.sleep(0.02)
+            beats.append((await PipelineUpload.get(upload.id)).heartbeat_at)
+        return {"new_messages": 0}
+
+    async def no_delete(bucket, file_id):
+        return None
+
+    async def no_pause():
+        return None
+
+    monkeypatch.setattr(pipeline, "_process_claimed", slow)
+    monkeypatch.setattr(pipeline, "_delete", no_delete)
+    monkeypatch.setattr(pipeline, "pause_reason", no_pause)
+    up = await _upload("busy", 1)
+    await pipeline._process_one(str(up.id))
+    assert beats[0] is not None and beats[-1] > beats[0]

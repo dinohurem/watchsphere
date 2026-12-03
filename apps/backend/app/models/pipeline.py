@@ -38,6 +38,9 @@ class PipelineUpload(Document):
     # watermark never moves back, and it waits behind live uploads.
     backfill: bool = False
     received_at: datetime = Field(default_factory=datetime.utcnow)
+    # Written when claimed and every minute while processing. An upload left "processing" with an
+    # old (or no) heartbeat belongs to an instance that is gone and is put back in the queue.
+    heartbeat_at: Optional[datetime] = None
     processed_at: Optional[datetime] = None
 
     class Settings:

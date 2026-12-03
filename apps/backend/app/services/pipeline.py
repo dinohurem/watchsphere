@@ -77,6 +77,13 @@ INFLIGHT_WAIT_SECONDS = 30 * 60
 # A restarted instance waits this long before taking over interrupted uploads, so
 # an old instance still finishing during a deploy is not processed twice.
 RECOVERY_DELAY_SECONDS = 30
+# A deploy starts the new instance before the old one stops; the old one's running uploads stayed
+# "processing" until the next restart (8 stuck after the 3 Dec 2026 deploy). Running uploads write a
+# heartbeat; ones without a recent heartbeat are requeued at startup and then every few minutes.
+HEARTBEAT_SECONDS = 60
+STALE_AFTER_SECONDS = 10 * 60
+STALE_SWEEP_SECONDS = 5 * 60
+_sweep_task: Optional[asyncio.Task] = None
 RECOVERY_RETRIES = 10
 RECOVERY_RETRY_SECONDS = 60
 # While processing is paused (AI out of credit, database nearly full) the worker
@@ -1012,11 +1019,13 @@ async def _process_one(upload_id: str) -> dict:
     claimed = await PipelineUpload.get_motor_collection().find_one_and_update(
         {"_id": ObjectId(upload_id), "status": {"$in": [UploadStatus.RECEIVED.value, UploadStatus.FAILED.value]},
          "attempts": {"$lt": MAX_ATTEMPTS}},
-        {"$set": {"status": UploadStatus.PROCESSING.value}, "$inc": {"attempts": 1}},
+        {"$set": {"status": UploadStatus.PROCESSING.value, "heartbeat_at": datetime.utcnow()},
+         "$inc": {"attempts": 1}},
     )
     if not claimed:
         return {"skipped": True}
     _claimed_here.add(upload_id)
+    heartbeat = asyncio.create_task(_heartbeat(upload_id))
     t0 = time.monotonic()
     upload = await PipelineUpload.get(ObjectId(upload_id))
     try:
@@ -1051,7 +1060,23 @@ async def _process_one(upload_id: str) -> dict:
         await upload.save()
         return {"error": upload.error}
     finally:
+        heartbeat.cancel()
         _claimed_here.discard(upload_id)
+
+
+async def _heartbeat(upload_id: str) -> None:
+    """Mark the upload as alive while this instance processes it."""
+    from app.models.pipeline import PipelineUpload, UploadStatus
+
+    while True:
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        try:
+            await PipelineUpload.get_motor_collection().update_one(
+                {"_id": ObjectId(upload_id), "status": UploadStatus.PROCESSING.value},
+                {"$set": {"heartbeat_at": datetime.utcnow()}},
+            )
+        except Exception as exc:  # a missed beat only risks a duplicate run, never a lost one
+            logger.warning("pipeline: heartbeat for %s failed: %s", upload_id, str(exc)[:200])
 
 
 def kick_processing() -> None:
@@ -1408,23 +1433,40 @@ async def recover_interrupted_uploads(delay: float = RECOVERY_DELAY_SECONDS) -> 
 
 
 async def _recover(PipelineUpload, UploadStatus) -> dict:
+    """Requeue uploads left "processing" by an instance that is gone: not claimed here and without
+    a heartbeat in the last STALE_AFTER_SECONDS (no heartbeat at all = claimed by older code).
+    Uploads another live instance is still running (deploy overlap) keep their fresh heartbeat."""
+    global _sweep_task
     coll = PipelineUpload.get_motor_collection()
+    abandoned = {
+        "status": UploadStatus.PROCESSING.value,
+        "_id": {"$nin": [ObjectId(i) for i in _claimed_here]},
+        "$or": [{"heartbeat_at": None},
+                {"heartbeat_at": {"$lt": datetime.utcnow() - timedelta(seconds=STALE_AFTER_SECONDS)}}],
+    }
     gave_up = await coll.update_many(
-        {"status": UploadStatus.PROCESSING.value, "attempts": {"$gte": MAX_ATTEMPTS},
-         "_id": {"$nin": [ObjectId(i) for i in _claimed_here]}},
+        {**abandoned, "attempts": {"$gte": MAX_ATTEMPTS}},
         {"$set": {"status": UploadStatus.FAILED.value,
                   "error": "Interrupted by server restarts too often; not retried automatically"}},
     )
-    requeued = await coll.update_many(
-        {"status": UploadStatus.PROCESSING.value,
-         "_id": {"$nin": [ObjectId(i) for i in _claimed_here]}},
-        {"$set": {"status": UploadStatus.RECEIVED.value}},
-    )
+    requeued = await coll.update_many(abandoned, {"$set": {"status": UploadStatus.RECEIVED.value}})
     if gave_up.modified_count or requeued.modified_count:
-        logger.warning("pipeline: startup recovery: %d upload(s) requeued, %d marked failed",
+        logger.warning("pipeline: recovery: %d abandoned upload(s) requeued, %d marked failed",
                        requeued.modified_count, gave_up.modified_count)
     kick_processing()
+    if _sweep_task is None or _sweep_task.done() or _sweep_task.get_loop() is not asyncio.get_running_loop():
+        _sweep_task = asyncio.create_task(_sweep_abandoned(PipelineUpload, UploadStatus))
     return {"requeued": requeued.modified_count, "failed": gave_up.modified_count}
+
+
+async def _sweep_abandoned(PipelineUpload, UploadStatus) -> None:
+    """After startup: an instance that stops later (the old one of a deploy) leaves uploads behind."""
+    while True:
+        await asyncio.sleep(STALE_SWEEP_SECONDS)
+        try:
+            await _recover(PipelineUpload, UploadStatus)
+        except Exception as exc:
+            logger.warning("pipeline: abandoned-upload sweep failed: %s", str(exc)[:200])
 
 
 async def _process_claimed(upload) -> dict:
