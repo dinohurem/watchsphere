@@ -138,10 +138,10 @@ export function RetailPricesPage() {
       )}
 
       <Card className="overflow-hidden">
-        <div className="flex items-center gap-3 border-b border-ws-border px-6 py-3.5 text-[14px] font-semibold text-ws-grey">
+        <div className="flex items-center gap-2 border-b border-ws-border px-4 py-3.5 text-[14px] font-semibold text-ws-grey sm:gap-3 sm:px-6">
           <span className="flex-1">Country</span>
-          <span className="w-40 text-right">Retail price</span>
-          <span className="w-16 text-right">Market</span>
+          <span className="shrink-0 text-right sm:w-40">Retail price</span>
+          <span className="w-12 shrink-0 text-right sm:w-16">Market</span>
         </div>
         {rows.map((row, index) => {
           const rowStatus = loading ? 'loading' : row.status;
@@ -149,11 +149,11 @@ export function RetailPricesPage() {
             <div
               key={row.code}
               className={cn(
-                'flex items-center gap-3 px-6 py-3.5',
+                'flex items-center gap-2 px-4 py-3.5 sm:gap-3 sm:px-6',
                 index > 0 && 'border-t border-ws-border'
               )}
             >
-              <CountryCode code={row.code} className="w-9" />
+              <CountryCode code={row.code} className="w-9 shrink-0" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[16px] font-semibold text-ws-text">{row.name}</p>
                 <p className="truncate text-[14px] text-ws-grey">{row.tax_label}</p>
@@ -162,19 +162,19 @@ export function RetailPricesPage() {
                 <Skeleton className="h-4 w-24" />
               ) : rowStatus === 'ok' && row.list_price !== null ? (
                 <>
-                  <div className="w-40 text-right">
-                    <p className="text-[16px] font-bold text-ws-text">
+                  <div className="shrink-0 text-right sm:w-40">
+                    <p className="whitespace-nowrap text-[15px] font-bold text-ws-text sm:text-[16px]">
                       {formatPrice(row.list_price, row.list_currency)}
                     </p>
                     {row.list_currency !== currency && row.list_price_converted !== null && (
-                      <p className="text-[13px] text-ws-grey">
+                      <p className="whitespace-nowrap text-[13px] text-ws-grey">
                         {formatApprox(row.list_price_converted, currency)}
                       </p>
                     )}
                   </div>
                   <span
                     className={cn(
-                      'w-16 text-right text-[16px] font-semibold',
+                      'w-12 shrink-0 text-right text-[15px] font-semibold sm:w-16 sm:text-[16px]',
                       pctClass(row.vs_retail_pct)
                     )}
                   >
@@ -182,7 +182,7 @@ export function RetailPricesPage() {
                   </span>
                 </>
               ) : (
-                <span className="text-[14px] font-medium text-ws-grey">
+                <span className="shrink-0 text-[14px] font-medium text-ws-grey">
                   {rowStatus === 'discontinued' ? 'Discontinued' : 'No data'}
                 </span>
               )}
