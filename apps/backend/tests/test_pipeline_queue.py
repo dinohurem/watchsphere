@@ -383,6 +383,34 @@ async def test_sweep_requeues_uploads_whose_instance_stopped_later(upload_db, mo
 
 
 @pytest.mark.asyncio
+async def test_sweep_runs_while_startup_cleanup_is_still_busy(upload_db, monkeypatch):
+    """The startup cleanups can take 30 min; uploads left behind must not wait for them."""
+    from app.models.pipeline import PipelineUpload, UploadStatus
+
+    monkeypatch.setattr(pipeline, "kick_processing", lambda: None)
+    monkeypatch.setattr(pipeline, "STALE_SWEEP_SECONDS", 0.01)
+    cleanup_done = asyncio.Event()
+
+    async def slow_cleanup(*a, **k):
+        await cleanup_done.wait()
+        return {}
+
+    monkeypatch.setattr(pipeline, "apply_review_retention", slow_cleanup)
+    stuck = await _processing("left-by-old-code", None)  # claimed by code without heartbeats
+    startup = asyncio.create_task(pipeline.recover_interrupted_uploads(delay=0))
+    try:
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if (await PipelineUpload.get(stuck.id)).status == UploadStatus.RECEIVED:
+                break
+        assert (await PipelineUpload.get(stuck.id)).status == UploadStatus.RECEIVED
+        assert not startup.done()
+    finally:
+        cleanup_done.set()
+        startup.cancel()
+
+
+@pytest.mark.asyncio
 async def test_running_upload_keeps_its_heartbeat_fresh(upload_db, monkeypatch):
     from app.models.pipeline import PipelineUpload
 
