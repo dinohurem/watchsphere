@@ -36,9 +36,9 @@ class Settings(BaseSettings):
     OPENAI_VISION_MODEL: str = "gpt-6-luna"
 
     # One-time codes. Email is the only delivery channel - the WhatsApp number
-    # identifies the account but never receives anything, so Postmark
-    # (POSTMARK_API_KEY below) is the single dependency for signup and
-    # passwordless login.
+    # identifies the account but never receives anything, so the email
+    # provider (Mailgun or Postmark, below) is the single dependency for
+    # signup and passwordless login.
     EMAIL_OTP_EXPIRY_MINUTES: int = 10
     # Minimum gap between code requests for the same account.
     EMAIL_OTP_RESEND_COOLDOWN_SECONDS: int = 60
@@ -61,7 +61,14 @@ class Settings(BaseSettings):
     # means the callback URL from the Monri merchant settings is used.
     API_PUBLIC_URL: str = ""
 
-    # Email (Postmark)
+    # Email. Mailgun is used when MAILGUN_API_KEY and MAILGUN_DOMAIN are set;
+    # Postmark (POSTMARK_API_KEY) is then only the fallback when Mailgun
+    # refuses a message, and the only provider when Mailgun is not configured.
+    MAILGUN_API_KEY: str = ""
+    # The sending domain verified in Mailgun, e.g. mg.watchsphere.io.
+    MAILGUN_DOMAIN: str = ""
+    # "eu" or "us": the region the Mailgun account and domain were created in.
+    MAILGUN_REGION: str = "us"
     POSTMARK_API_KEY: str = ""
     # No default on purpose. A wrong From is rejected by Postmark and that
     # rejection is only visible in the logs, so a baked-in fallback turns a

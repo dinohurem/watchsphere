@@ -32,19 +32,25 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Outbound mail carries the one-time codes for signup and passwordless login,
-# and a misconfiguration there is invisible from the outside: Postmark refuses
+# and a misconfiguration there is invisible from the outside: the provider refuses
 # the message, the API still answers 200, and the user waits for a code that was
 # never sent. Say so at boot rather than one failed signup at a time.
 if settings.ENVIRONMENT != "development":
-    if not settings.POSTMARK_API_KEY:
+    if not (settings.MAILGUN_API_KEY and settings.MAILGUN_DOMAIN) and not settings.POSTMARK_API_KEY:
         logger.error(
-            "POSTMARK_API_KEY is not set — signup and passwordless login cannot "
-            "deliver their one-time codes"
+            "No email provider is configured (MAILGUN_API_KEY + MAILGUN_DOMAIN, or "
+            "POSTMARK_API_KEY) — signup and passwordless login cannot deliver "
+            "their one-time codes"
+        )
+    elif bool(settings.MAILGUN_API_KEY) != bool(settings.MAILGUN_DOMAIN):
+        logger.error(
+            "Only one of MAILGUN_API_KEY and MAILGUN_DOMAIN is set — Mailgun is "
+            "not used until both are"
         )
     if not settings.EMAIL_FROM:
         logger.error(
             "EMAIL_FROM is not set — outbound mail has no sender address and "
-            "Postmark will refuse it"
+            "the email provider will refuse it"
         )
 
 # Create FastAPI app

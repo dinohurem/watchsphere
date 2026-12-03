@@ -7,13 +7,29 @@ logger = logging.getLogger(__name__)
 
 
 class EmailService:
-    """Email service using Postmark API"""
+    """Outbound email via Mailgun, with Postmark as the fallback.
+
+    Mailgun is used when MAILGUN_API_KEY and MAILGUN_DOMAIN are both set. When
+    Mailgun refuses a message and POSTMARK_API_KEY is set, the same message is
+    sent through Postmark, so the switch can't lose one-time codes while the
+    Mailgun domain is still being verified. Without Mailgun, Postmark alone.
+    """
 
     def __init__(self):
         self.api_key = settings.POSTMARK_API_KEY
+        self.mailgun_key = settings.MAILGUN_API_KEY
+        self.mailgun_domain = settings.MAILGUN_DOMAIN.strip()
+        region = (settings.MAILGUN_REGION or "us").strip().lower()
+        self.mailgun_url = (
+            "https://api.eu.mailgun.net" if region == "eu" else "https://api.mailgun.net"
+        )
         self.from_email = settings.EMAIL_FROM
         self.from_name = settings.EMAIL_FROM_NAME
         self.base_url = "https://api.postmarkapp.com"
+
+    @property
+    def _mailgun_ready(self) -> bool:
+        return bool(self.mailgun_key and self.mailgun_domain)
 
     async def _send_email(
         self,
@@ -22,25 +38,68 @@ class EmailService:
         html_content: str,
         text_content: str,
     ) -> bool:
-        """Send email via Postmark API"""
+        """Send one email; True only when a provider accepted it."""
         if not self.from_email:
             logger.error(
                 "EMAIL_FROM is not configured - email to %s was NOT sent", to_email
             )
             return False
 
-        if not self.api_key:
+        if not self._mailgun_ready and not self.api_key:
             # Only development may treat "not configured" as success. Reporting
             # success in production made a missing key indistinguishable from a
             # delivered email: signup returned 201 and no code was ever sent.
             if settings.ENVIRONMENT == "development":
-                logger.warning("No Postmark API key; email to %s not sent (development)", to_email)
+                logger.warning("No email provider; email to %s not sent (development)", to_email)
                 return True
             logger.error(
-                "POSTMARK_API_KEY is not configured - email to %s was NOT sent", to_email
+                "No email provider is configured (MAILGUN_API_KEY + MAILGUN_DOMAIN "
+                "or POSTMARK_API_KEY) - email to %s was NOT sent", to_email
             )
             return False
 
+        if self._mailgun_ready:
+            if await self._send_mailgun(to_email, subject, html_content, text_content):
+                return True
+            if not self.api_key:
+                return False
+            logger.warning("Mailgun failed for %s; sending through Postmark instead", to_email)
+
+        return await self._send_postmark(to_email, subject, html_content, text_content)
+
+    async def _send_mailgun(
+        self, to_email: str, subject: str, html_content: str, text_content: str
+    ) -> bool:
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f"{self.mailgun_url}/v3/{self.mailgun_domain}/messages",
+                    auth=("api", self.mailgun_key),
+                    data={
+                        "from": f"{self.from_name} <{self.from_email}>",
+                        "to": to_email,
+                        "subject": subject,
+                        "html": html_content,
+                        "text": text_content,
+                    },
+                    timeout=30.0,
+                )
+            if response.status_code == 200:
+                return True
+            # 401 = wrong key or wrong region; 404 = domain not in this
+            # account/region; 403 = domain not verified or sandbox recipient.
+            logger.error(
+                "Mailgun rejected the email to %s: HTTP %s %s",
+                to_email, response.status_code, response.text[:300],
+            )
+            return False
+        except Exception as e:
+            logger.exception("Mailgun transport failure sending to %s: %s", to_email, e)
+            return False
+
+    async def _send_postmark(
+        self, to_email: str, subject: str, html_content: str, text_content: str
+    ) -> bool:
         try:
             async with httpx.AsyncClient() as client:
                 response = await client.post(
