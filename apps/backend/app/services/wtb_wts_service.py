@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import logging
+from concurrent.futures.process import BrokenProcessPool
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Optional
@@ -4599,6 +4600,109 @@ async def _load_app_peers(ws_codes: list[str], rates: dict) -> dict[str, list[tu
     return out
 
 
+async def _process_messages_in_thread(loop, messages, mode, watch_index, group_name, ref_month, ref_year,
+                                      rates, _report) -> dict:
+    """The matching loop in a thread of this process, with progress for the admin generator."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Shared dict for thread-safe progress updates from the sync worker.
+    # The sync function writes to it; we poll it here on the event loop and
+    # push updates to MongoDB so the frontend sees real-time progress.
+    progress_state = {"percent": 15, "detail": "Starting..."}
+    logger.info("process_generation: launching thread pool for message processing...")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = loop.run_in_executor(
+            pool,
+            _process_messages_sync,
+            messages, mode, watch_index, group_name, ref_month, ref_year,
+            progress_state, rates,
+        )
+        last_reported_pct = 15
+        poll_count = 0
+        while not future.done():
+            await asyncio.sleep(1.0)
+            poll_count += 1
+            pct = progress_state.get("percent", last_reported_pct)
+            detail = progress_state.get("detail", "")
+            if pct > last_reported_pct:
+                last_reported_pct = pct
+                logger.info(f"process_generation: thread progress {pct}% — {detail}")
+                await _report("processing", pct, detail)
+        logger.info(f"process_generation: thread finished after {poll_count} polls")
+        return future.result()
+
+
+# --------------------------------------------------------------------------- #
+# Matching in separate processes (PIPELINE_PARSE_PROCESSES)
+# --------------------------------------------------------------------------- #
+# One Python process runs Python code on one core at a time. With 8 uploads in parallel the
+# matching loop kept the web process's core busy and every API request waited (Dec 2026).
+
+_parse_pool_state: dict = {"pool": None}
+_index_blob_state: dict = {"index": None, "token": None, "bytes": None}
+_child_index: dict = {"token": None, "index": None}
+
+
+def _parse_pool():
+    """The process pool for matching, or None when PIPELINE_PARSE_PROCESSES is 0."""
+    from app.core.config import settings
+
+    n = settings.PIPELINE_PARSE_PROCESSES
+    if n <= 0:
+        return None
+    if _parse_pool_state["pool"] is None:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
+        # spawn: forking a process with running threads (Motor, asyncio) can deadlock the child.
+        _parse_pool_state["pool"] = ProcessPoolExecutor(
+            max_workers=n, mp_context=multiprocessing.get_context("spawn"), initializer=_child_init)
+        logger.info(f"process_generation: matching runs in {n} separate process(es)")
+    return _parse_pool_state["pool"]
+
+
+def _reset_parse_pool() -> None:
+    pool = _parse_pool_state["pool"]
+    _parse_pool_state["pool"] = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _index_blob(watch_index: dict) -> tuple[str, bytes]:
+    """The pickled catalog index and a token for it. Pickled once per index build; each child
+    unpickles it once per token (12 MB, ~1 s) and keeps it for the following runs."""
+    import pickle
+    import uuid
+
+    st = _index_blob_state
+    if st["index"] is not watch_index:
+        st["bytes"] = pickle.dumps(watch_index, protocol=pickle.HIGHEST_PROTOCOL)
+        st["token"] = uuid.uuid4().hex
+        st["index"] = watch_index
+    return st["token"], st["bytes"]
+
+
+def _child_init() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+
+def _process_messages_in_child(token: str, index_bytes: bytes, remark_config, messages: list[dict],
+                               mode: str, group_name: str, ref_month: int, ref_year: int,
+                               rates: Optional[dict]) -> dict:
+    """Runs in a pool process: the module globals the loop reads are set from the parent's run."""
+    import pickle
+
+    global _ACTIVE_REMARK_CONFIG, _fuzzy_match_count
+    if _child_index["token"] != token:
+        _child_index["index"] = pickle.loads(index_bytes)
+        _child_index["token"] = token
+    _ACTIVE_REMARK_CONFIG = remark_config
+    _fuzzy_match_count = 0
+    _fuzzy_match_cache.clear()
+    return _process_messages_sync(messages, mode, _child_index["index"], group_name, ref_month, ref_year,
+                                  None, rates)
+
+
 async def process_generation(
     txt_content: str,
     mode: str,
@@ -4616,7 +4720,6 @@ async def process_generation(
     The CPU-heavy matching loop runs in a thread pool so the event loop stays
     responsive for progress polling, /auth/me, and other HTTP requests."""
     import time
-    from concurrent.futures import ThreadPoolExecutor
     t_start = time.time()
 
     async def _report(stage: str, percent: int, detail: str = ""):
@@ -4650,38 +4753,28 @@ async def process_generation(
 
     await _report("processing", 15, f"Processing {total_messages:,} messages...")
 
-    # Shared dict for thread-safe progress updates from the sync worker.
-    # The sync function writes to it; we poll it here on the event loop and
-    # push updates to MongoDB so the frontend sees real-time progress.
-    progress_state = {"percent": 15, "detail": "Starting..."}
+    loop = asyncio.get_event_loop()
+    sync_result = None
+    # Automatic runs (no progress to report, catalog index) match in a separate process.
+    pool = _parse_pool() if progress_callback is None and not jsonl_content else None
+    if pool is not None:
+        token, blob = _index_blob(watch_index)
+        try:
+            sync_result = await loop.run_in_executor(
+                pool, _process_messages_in_child, token, blob, _ACTIVE_REMARK_CONFIG,
+                messages, mode, group_name, ref_month, ref_year, rates,
+            )
+            _fuzzy_match_count = sync_result["fuzzy_match_count"]
+        except BrokenProcessPool as exc:
+            # A child died (out of memory, killed): start a fresh pool next time, run this one here.
+            logger.error(f"process_generation: matching process died ({exc}); running in a thread")
+            _reset_parse_pool()
+            sync_result = None
 
     # Run CPU-bound matching in a thread pool so the event loop stays free
-    loop = asyncio.get_event_loop()
-    logger.info("process_generation: launching thread pool for message processing...")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = loop.run_in_executor(
-            pool,
-            _process_messages_sync,
-            messages, mode, watch_index, group_name, ref_month, ref_year,
-            progress_state, rates,
-        )
-
-        # Poll the shared progress state while the thread works and push
-        # updates to MongoDB so the frontend progress endpoint returns fresh data.
-        last_reported_pct = 15
-        poll_count = 0
-        while not future.done():
-            await asyncio.sleep(1.0)
-            poll_count += 1
-            pct = progress_state.get("percent", last_reported_pct)
-            detail = progress_state.get("detail", "")
-            if pct > last_reported_pct:
-                last_reported_pct = pct
-                logger.info(f"process_generation: thread progress {pct}% — {detail}")
-                await _report("processing", pct, detail)
-
-        logger.info(f"process_generation: thread finished after {poll_count} polls")
-        sync_result = future.result()
+    if sync_result is None:
+        sync_result = await _process_messages_in_thread(
+            loop, messages, mode, watch_index, group_name, ref_month, ref_year, rates, _report)
 
     matched_rows = sync_result["matched_rows"]
     needs_review_rows = sync_result["needs_review_rows"]

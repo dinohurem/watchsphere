@@ -109,6 +109,10 @@ class Settings(BaseSettings):
     # Uploads processed at the same time (never two of the same group). Each run
     # mostly waits on the AI models; the Mac mini sends ~65 hourly exports.
     PIPELINE_WORKERS: int = 3
+    # Separate processes for the CPU-bound matching loop of automatic runs. One Python process uses
+    # one core; with this set, that many cores run matching while the API stays responsive.
+    # 0 = run it in a thread of the web process, as before.
+    PIPELINE_PARSE_PROCESSES: int = 0
     # Daily audit of the imported offers against their dealer lines (app/services/parser_audit.py)
     PARSER_AUDIT_ENABLED: bool = True
     PARSER_AUDIT_HOUR_UTC: int = 6
