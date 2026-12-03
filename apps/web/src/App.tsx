@@ -207,6 +207,9 @@ function App() {
           <Route path="checks" element={<ChecksPage />} />
           <Route path="checks/:tool" element={<ChecksPage />} />
           <Route path="account/*" element={<AccountPage />} />
+          {/* Released iPhone builds open /app/profile/billing to subscribe */}
+          <Route path="profile/billing" element={<Navigate to="/app/account/billing" replace />} />
+          <Route path="profile/*" element={<Navigate to="/app/account" replace />} />
           {/* Old web-only sections and bookmarks land on Home */}
           <Route path="*" element={<Navigate to="/app" replace />} />
         </Route>
