@@ -22,6 +22,7 @@ import hashlib
 import io
 import logging
 import re
+import time
 import zipfile
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -68,6 +69,9 @@ class _Claim:
 
 
 _inflight: dict[str, _Claim] = {}  # message key -> the run parsing it
+# Uploads this instance is processing right now. Startup recovery must not requeue them: it runs
+# after the startup cleanups, which took 31 min once, and requeued 14 running uploads (Dec 2026).
+_claimed_here: set[str] = set()
 # A worker waits at most this long for another run to finish a message; then it parses it itself.
 INFLIGHT_WAIT_SECONDS = 30 * 60
 # A restarted instance waits this long before taking over interrupted uploads, so
@@ -1012,12 +1016,19 @@ async def _process_one(upload_id: str) -> dict:
     )
     if not claimed:
         return {"skipped": True}
+    _claimed_here.add(upload_id)
+    t0 = time.monotonic()
     upload = await PipelineUpload.get(ObjectId(upload_id))
     try:
         reason = await pause_reason()
         if reason:
             raise ProcessingPaused(reason)
         stats = await _process_claimed(upload)
+        timing = stats.get("timing") or {}
+        logger.info("pipeline: %s done in %.0fs: %s new message(s), %s parsed, %s repost(s), %s waited, "
+                    "%s new order(s); %s", upload.group_name, time.monotonic() - t0, stats.get("new_messages", 0),
+                    stats.get("parsed", 0), stats.get("reposts_skipped", 0), stats.get("reposts_waited", 0),
+                    stats.get("new_orders", 0), ", ".join(f"{k} {v:.0f}s" for k, v in timing.items()))
         upload.status = UploadStatus.DONE
         upload.stats = {k: v for k, v in stats.items() if k != "new_order_ids"}
         upload.error = None
@@ -1039,6 +1050,8 @@ async def _process_one(upload_id: str) -> dict:
         upload.error = str(exc)[:500]
         await upload.save()
         return {"error": upload.error}
+    finally:
+        _claimed_here.discard(upload_id)
 
 
 def kick_processing() -> None:
@@ -1385,12 +1398,14 @@ async def recover_interrupted_uploads(delay: float = RECOVERY_DELAY_SECONDS) -> 
 async def _recover(PipelineUpload, UploadStatus) -> dict:
     coll = PipelineUpload.get_motor_collection()
     gave_up = await coll.update_many(
-        {"status": UploadStatus.PROCESSING.value, "attempts": {"$gte": MAX_ATTEMPTS}},
+        {"status": UploadStatus.PROCESSING.value, "attempts": {"$gte": MAX_ATTEMPTS},
+         "_id": {"$nin": [ObjectId(i) for i in _claimed_here]}},
         {"$set": {"status": UploadStatus.FAILED.value,
                   "error": "Interrupted by server restarts too often; not retried automatically"}},
     )
     requeued = await coll.update_many(
-        {"status": UploadStatus.PROCESSING.value},
+        {"status": UploadStatus.PROCESSING.value,
+         "_id": {"$nin": [ObjectId(i) for i in _claimed_here]}},
         {"$set": {"status": UploadStatus.RECEIVED.value}},
     )
     if gave_up.modified_count or requeued.modified_count:
@@ -1450,8 +1465,11 @@ async def _process_claimed(upload) -> dict:
                 mine[k] = _inflight[k] = _Claim()
     loaded: dict[str, Any] = {}
     new_ids: list[str] = []
+    timing = stats.setdefault("timing", {})
     try:
+        t = time.monotonic()
         stats["reposts_refreshed_offers"], reparse = await _refresh_reposts(reposts)
+        timing["reposts"] = time.monotonic() - t
         if reparse:
             # An old offer these lines no longer support: read the message again instead of keeping it alive.
             again = {id(m) for m in reparse}
@@ -1474,12 +1492,14 @@ async def _process_claimed(upload) -> dict:
     stats["reposts_waited"] = len(waits)
     if waits:
         done_by_other, parse_now = [], []
+        t = time.monotonic()
         for m, claim in waits:
             try:
                 await asyncio.wait_for(claim.done.wait(), INFLIGHT_WAIT_SECONDS)
             except asyncio.TimeoutError:
                 pass
             (done_by_other if claim.ok else parse_now).append(m)
+        timing["wait_other_runs"] = time.monotonic() - t
         refreshed, reparse = await _refresh_reposts(done_by_other)
         stats["reposts_refreshed_offers"] += refreshed
         again = {id(m) for m in reparse}
@@ -1515,14 +1535,20 @@ async def _parse_and_route(upload, msgs: list[dict], last: Optional[datetime], a
     ref = last or datetime.utcnow()
 
     new_ids: list[str] = []
+    timing = stats.setdefault("timing", {})
+    stats["parsed"] = stats.get("parsed", 0) + len(msgs)
     for mode in MODES:
+        t = time.monotonic()
         run_id, buckets = await _run_generator(text, media, upload.group_name, mode, ref, str(admin.id))
+        timing[f"generator_{mode}"] = timing.get(f"generator_{mode}", 0.0) + time.monotonic() - t
         # Rows matched without the AI would land in review and the watermark would
         # move past them; wait for credit instead.
         _raise_if_ai_exhausted()
         upload.run_ids.setdefault(mode, run_id)
         ctx = {"group_name": upload.group_name, "upload_id": str(upload.id), "run_id": run_id}
+        t = time.monotonic()
         mode_stats = await route_rows(buckets, mode, ctx, media, admin)
+        timing[f"route_{mode}"] = timing.get(f"route_{mode}", 0.0) + time.monotonic() - t
         new_ids.extend(mode_stats.pop("new_order_ids", []))
         prev = stats["modes"].get(mode)
         if prev is None:
