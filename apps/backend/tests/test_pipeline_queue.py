@@ -262,3 +262,26 @@ async def test_recovery_retries_until_writes_work(upload_db, fake_processing, mo
     assert calls["n"] == 3
     await pipeline._drain_task
     assert fake_processing["order"] == ["interrupted"]
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_leaves_this_instances_running_uploads_alone(monkeypatch):
+    """Dec 2026: recovery ran 31 min after start (slow cleanups first) and requeued 14 uploads
+    this instance was still processing."""
+    from beanie import init_beanie
+    from mongomock_motor import AsyncMongoMockClient
+
+    from app.models.pipeline import PipelineUpload, UploadStatus
+    from app.services import pipeline
+
+    await init_beanie(database=AsyncMongoMockClient()["rec_test"], document_models=[PipelineUpload])
+    mine = PipelineUpload(group_name="A", chat_gridfs_id="a", chat_sha256="a", status="processing", attempts=1)
+    left = PipelineUpload(group_name="B", chat_gridfs_id="b", chat_sha256="b", status="processing", attempts=1)
+    await mine.insert()
+    await left.insert()
+    monkeypatch.setattr(pipeline, "kick_processing", lambda: None)
+    monkeypatch.setattr(pipeline, "_claimed_here", {str(mine.id)})
+    out = await pipeline._recover(PipelineUpload, UploadStatus)
+    assert out["requeued"] == 1
+    assert (await PipelineUpload.get(mine.id)).status == UploadStatus.PROCESSING
+    assert (await PipelineUpload.get(left.id)).status == UploadStatus.RECEIVED
