@@ -123,7 +123,7 @@ async def _issue_email_code(email: str, user_name: Optional[str] = None) -> bool
     if not sent:
         logger.error(
             "Verification code for %s was generated but NOT delivered - check "
-            "POSTMARK_API_KEY and the sender signature for %s",
+            "the email provider settings and the sender domain of %s",
             email, settings.EMAIL_FROM,
         )
     return sent

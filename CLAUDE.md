@@ -38,7 +38,7 @@ watchsphere/
 | Payments | Monri payment gateway |
 | Push notifications | Expo Push + Firebase Cloud Messaging |
 | File storage | Firebase Storage (WebP optimization + thumbnails) |
-| Email | Postmark |
+| Email | Mailgun (Postmark as fallback) |
 | AI | OpenAI API |
 
 ## Common Commands
