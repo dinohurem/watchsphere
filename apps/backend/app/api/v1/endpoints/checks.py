@@ -56,6 +56,24 @@ COUNTRIES = [
 ]
 
 
+def _all_countries() -> list:
+    """Every other country after the common ones, A-Z (Dec 2026: numbers from countries missing
+    in the picker could not be entered)."""
+    import phonenumbers
+
+    from app.core.countries import COUNTRY_NAMES
+
+    have = {iso for _, iso, _ in COUNTRIES}
+    rest = sorted(
+        (COUNTRY_NAMES[r], r, f"+{phonenumbers.country_code_for_region(r)}")
+        for r in phonenumbers.SUPPORTED_REGIONS if r not in have and r in COUNTRY_NAMES
+    )
+    return COUNTRIES + rest
+
+
+COUNTRIES = _all_countries()
+
+
 def _flag(iso2: str) -> str:
     return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in iso2)
 
