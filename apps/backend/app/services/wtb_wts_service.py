@@ -1809,6 +1809,71 @@ JSON array:"""
     return all_results
 
 
+# Dealers repost the same lists all day with one line changed; every repost sent 2,000-3,000 rows to
+# the AI verification and OpenAI answered with timeouts (Dec 2026: 57% of the parsed lines had been
+# verified before). A verdict depends only on the item (line, current match, price, candidates), so
+# the same item reuses it for VERDICT_CACHE_DAYS. Bump VERDICT_CACHE_VERSION when the prompt changes.
+VERDICT_CACHE_DAYS = 3
+VERDICT_CACHE_VERSION = "v1"
+_verdict_index_ready = False
+
+
+def _verdict_key(it: dict, mode: str) -> str:
+    import hashlib
+
+    text = re.sub(r"\s+", " ", (it.get("original_text") or "")[:400]).strip().lower()
+    cands = ",".join(sorted(c.lower() for c in (it.get("candidates") or [])[:8]))
+    parts = [VERDICT_CACHE_VERSION, mode, text, (it.get("current_ws_code") or "").lower(),
+             str(it.get("current_price") or ""), (it.get("current_currency") or "").upper(), cands,
+             (it.get("brand_hint") or "").lower()]
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _verdict_collection():
+    return Watch.get_motor_collection().database["ai_verdict_cache"]
+
+
+async def _cached_verdicts(items: list[dict], mode: str) -> dict[int, dict]:
+    """{item index: verdict} for the items verified before. Never fails the run."""
+    global _verdict_index_ready
+    try:
+        coll = _verdict_collection()
+        if not _verdict_index_ready:
+            await coll.create_index("expires_at", expireAfterSeconds=0)
+            await coll.create_index("key", unique=True)
+            _verdict_index_ready = True
+        keys = {_verdict_key(it, mode): it["index"] for it in items}
+        out: dict[int, dict] = {}
+        async for d in coll.find({"key": {"$in": list(keys)}, "expires_at": {"$gt": datetime.utcnow()}}):
+            out[keys[d["key"]]] = {**d["verdict"], "index": keys[d["key"]]}
+        return out
+    except Exception as e:
+        logger.warning(f"AI verification cache unavailable: {e}")
+        return {}
+
+
+async def _store_verdicts(items: list[dict], verdicts: list[dict], mode: str) -> None:
+    from pymongo import UpdateOne
+
+    by_index = {it["index"]: it for it in items}
+    expires = datetime.utcnow() + timedelta(days=VERDICT_CACHE_DAYS)
+    ops = []
+    for v in verdicts:
+        it = by_index.get(v.get("index"))
+        if it is None or v.get("action") not in ("keep", "flip", "demote"):
+            continue
+        key = _verdict_key(it, mode)
+        verdict = {k: val for k, val in v.items() if k != "index"}
+        ops.append(UpdateOne({"key": key}, {"$set": {"key": key, "verdict": verdict, "expires_at": expires}},
+                             upsert=True))
+    if not ops:
+        return
+    try:
+        await _verdict_collection().bulk_write(ops, ordered=False)
+    except Exception as e:
+        logger.warning(f"AI verification cache not saved: {e}")
+
+
 async def batch_ai_verify(
     items: list[dict],
     watch_index: dict,
@@ -1922,9 +1987,13 @@ JSON array:"""
 
         return await _request_json_array(client, prompt, "AI verification")
 
-    all_results = await _run_ai_batches(items, process_batch, "AI verification", timeout)
-    logger.info(f"batch_ai_verify: returned {len(all_results)} verdicts")
-    return all_results
+    cached = await _cached_verdicts(items, mode)
+    todo = [it for it in items if it["index"] not in cached]
+    fresh = await _run_ai_batches(todo, process_batch, "AI verification", timeout) if todo else []
+    await _store_verdicts(todo, fresh, mode)
+    logger.info(f"batch_ai_verify: returned {len(fresh) + len(cached)} verdicts "
+                f"({len(cached)} of {len(items)} from cache)")
+    return list(cached.values()) + fresh
 
 
 # Tokens we consider distinguishing descriptors (color/dial/bracelet/style markers).
