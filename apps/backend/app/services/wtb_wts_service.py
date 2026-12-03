@@ -18,7 +18,7 @@ from app.services.vision_matching import (
 )
 from app.services import remark_rules
 from app.services.ws_quality.classify import WTB_WORDS, is_advert, split_sections
-from app.services.ws_quality.dates import DateRead, format_month_year, read_date
+from app.services.ws_quality.dates import DateRead, expand_year, format_month_year, read_date
 from app.services.ws_quality.discount import find_discount, lone_discount
 from app.services.ws_quality.evidence import names_watch, watch_forms
 from app.services.ws_quality.normalize import clean as _ws_clean
@@ -788,6 +788,41 @@ def ref_stem(ref: str) -> str:
 def digit_key(ref: str) -> str:
     """All digits of the reference stem: '5980/1A' → '59801', 'RM07-01' → '0701'."""
     return re.sub(r'\D', '', ref_stem(ref))
+
+
+# The catalog index (7,000 watches, 60,000 fuzzy candidates) took 6-8 s of CPU per run and every
+# upload runs twice (WTS, WTB): with 8 uploads in parallel that was a quarter of the server's
+# CPU (Dec 2026). Runs share one copy, rebuilt when the catalog changes or after the TTL.
+# The index is read-only after it is built.
+WATCH_INDEX_TTL_SECONDS = 10 * 60
+_watch_index_cache: dict = {"key": None, "at": 0.0, "index": None}
+_watch_index_locks: dict = {}  # event loop -> Lock
+
+
+async def _catalog_version() -> tuple:
+    coll = Watch.get_motor_collection()
+    last = await coll.find_one({}, {"updated_at": 1}, sort=[("updated_at", -1)])
+    newest = await coll.find_one({}, {"_id": 1}, sort=[("_id", -1)])
+    return await coll.count_documents({}), (last or {}).get("updated_at"), (newest or {}).get("_id")
+
+
+async def cached_watch_index() -> dict:
+    """The catalog index, shared by all runs (see WATCH_INDEX_TTL_SECONDS)."""
+    import time
+
+    loop = asyncio.get_running_loop()
+    if loop not in _watch_index_locks:
+        # A new event loop (restart, tests) may see another database: never reuse its index.
+        _watch_index_locks.clear()
+        _watch_index_locks[loop] = asyncio.Lock()
+        _watch_index_cache.update(key=None, at=0.0, index=None)
+    async with _watch_index_locks[loop]:
+        key = await _catalog_version()
+        c = _watch_index_cache
+        if c["index"] is None or c["key"] != key or time.monotonic() - c["at"] > WATCH_INDEX_TTL_SECONDS:
+            c["index"] = await build_watch_index()
+            c["key"], c["at"] = key, time.monotonic()
+        return c["index"]
 
 
 async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
@@ -2259,7 +2294,7 @@ def normalize_month_year(text: str, ref_month: int, ref_year: int, mode: str) ->
 
     def _mm_yy(month: int, year: int) -> str:
         # Never a future card date (and never a month that does not exist).
-        if not 1 <= month <= 12 or not 1990 <= year <= 2099:
+        if not 1 <= month <= 12 or not 1960 <= year <= 2099:
             return ""
         if (year, month) > (ref_year, ref_month):
             return ""
@@ -2280,12 +2315,11 @@ def normalize_month_year(text: str, ref_month: int, ref_year: int, mode: str) ->
         year = yr if yr > 99 else 2000 + yr
         return _mm_yy(month, year)
 
-    # MM/YY or MM/YYYY: 09/25, 02/26, 02/2026
+    # MM/YY or MM/YYYY: 09/25, 02/26, 02/2026, 10/92 (vintage card)
     m = re.match(r'^(\d{1,2})[/\-](\d{2,4})$', text_clean)
     if m:
         month = int(m.group(1))
-        yr = int(m.group(2))
-        year = yr if yr > 99 else 2000 + yr
+        year = expand_year(int(m.group(2)))
         return _mm_yy(month, year)
 
     for name, num in month_names.items():
@@ -2293,8 +2327,7 @@ def normalize_month_year(text: str, ref_month: int, ref_year: int, mode: str) ->
             month = num
             yr_match = re.search(r'(\d{2,4})', text_clean.replace(name, ''))
             if yr_match:
-                yr = int(yr_match.group(1))
-                year = yr if yr > 99 else 2000 + yr
+                year = expand_year(int(yr_match.group(1)))
             else:
                 year = ref_year if month <= ref_month else ref_year - 1
             return _mm_yy(month, year)
@@ -4537,7 +4570,7 @@ async def process_generation(
 
     await _report("building_index", 5, "Building watch index...")
     logger.info("process_generation: building watch index...")
-    watch_index = await build_watch_index(jsonl_content)
+    watch_index = await build_watch_index(jsonl_content) if jsonl_content else await cached_watch_index()
     logger.info(f"process_generation: watch index built ({len(watch_index.get('by_ws_code', {}))} ws_codes, "
                 f"{len(watch_index.get('fuzzy_candidates', []))} fuzzy candidates) in {time.time()-t_start:.1f}s")
 
@@ -4981,12 +5014,12 @@ async def process_generation(
         Handles '02/26', 'N3/2026', '2025', '2025+', '11-2024', etc."""
         if not my:
             return None
-        m = re.search(r'(20\d{2})', my)
+        m = re.search(r'((?:19|20)\d{2})', my)
         if m:
             return int(m.group(1))
         m = re.search(r'/(\d{2})(?:\+|$)', my)
         if m:
-            return 2000 + int(m.group(1))
+            return expand_year(int(m.group(1)))
         m = re.match(r'^(\d{2})(?:/|\+|$)', my)
         if m:
             yy = int(m.group(1))

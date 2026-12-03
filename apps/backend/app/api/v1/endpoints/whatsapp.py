@@ -371,7 +371,8 @@ def parse_month_year(month_year: str) -> tuple[Optional[int], Optional[int], Opt
                 parts = clean_my.split('/')
                 watch_month = int(parts[0])
                 yr_part = parts[1]
-                watch_year = 2000 + int(yr_part) if len(yr_part) == 2 else int(yr_part)
+                from app.services.ws_quality.dates import expand_year
+                watch_year = expand_year(int(yr_part)) if len(yr_part) == 2 else int(yr_part)
             except (ValueError, IndexError):
                 pass
         else:

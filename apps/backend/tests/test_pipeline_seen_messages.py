@@ -102,3 +102,73 @@ async def test_another_dealer_posting_the_same_text_is_parsed(sdb):
     await _run(chats, "G", f"[25.11.26, 10:00:00] +852 9000 0001: {msg}\n", "a")
     await _run(chats, "G2", f"[25.11.26, 10:05:00] +852 9000 0009: {msg}\n", "b")
     assert len(runs) == 4
+
+
+@pytest.mark.asyncio
+async def test_the_same_list_in_two_groups_at_once_is_parsed_once(sdb, monkeypatch):
+    """Dec 2026: the Mac mini sends every group within minutes and 8 uploads run side by side; the
+    seen-check only knew a message after its run finished, so one list was parsed in every group."""
+    import asyncio
+
+    from app.models.order import Order, OrderStatus, OrderType
+
+    runs, chats = sdb
+    msg = "5711/1A N11 hkd 1.1m\n5712/1R 2024 hkd 2.1m"
+    started, release = asyncio.Event(), asyncio.Event()
+    real = pipeline._run_generator
+
+    async def slow_generator(chat_txt, media, group_name, mode, ref, admin_id):
+        if group_name == "A" and mode == "WTS":
+            started.set()
+            await release.wait()
+            # the offer this run creates
+            await Order(order_type=OrderType.SELL, brand="Patek", model="M", reference="5712/1R",
+                        ws_code="5712/1R", price=2_100_000, currency="HKD", country_code="HK", user_id="admin",
+                        whatsapp_phone="+85290000001", source_text="5712/1R 2024 hkd 2.1m",
+                        created_at=datetime(2026, 11, 25, 10, 0), status=OrderStatus.ACTIVE).insert()
+        return await real(chat_txt, media, group_name, mode, ref, admin_id)
+
+    monkeypatch.setattr(pipeline, "_run_generator", slow_generator)
+    a = asyncio.create_task(_run(chats, "A", f"[25.11.26, 10:00:00] +852 9000 0001: {msg}\n", "a"))
+    await started.wait()
+    b = asyncio.create_task(_run(chats, "B", f"[25.11.26, 10:02:00] +852 9000 0001: {msg}\n"
+                                             f"[25.11.26, 10:03:00] +852 9000 0001: 5167A 2024 hkd 420k\n", "b"))
+    await asyncio.sleep(0.05)
+    release.set()
+    sa, sb = await asyncio.gather(a, b)
+
+    texts = [r[2] for r in runs]
+    assert sum("5711/1A" in t for t in texts) == 2  # A's WTS + WTB only
+    assert all("5711" not in r[2] for r in runs if r[0] == "B")
+    assert sb["reposts_waited"] == 1 and sb["reposts_refreshed_offers"] == 1
+    o = await Order.find_one(Order.whatsapp_phone == "+85290000001")
+    assert o.created_at == datetime(2026, 11, 25, 10, 2)  # B's post time
+    assert not pipeline._inflight
+
+
+@pytest.mark.asyncio
+async def test_a_message_whose_run_failed_is_parsed_by_the_waiting_upload(sdb, monkeypatch):
+    import asyncio
+
+    runs, chats = sdb
+    msg = "5711/1A N11 hkd 1.1m\n5712/1R 2024 hkd 2.1m"
+    started, release = asyncio.Event(), asyncio.Event()
+    real = pipeline._run_generator
+
+    async def failing_generator(chat_txt, media, group_name, mode, ref, admin_id):
+        if group_name == "A":
+            started.set()
+            await release.wait()
+            raise RuntimeError("AI down")
+        return await real(chat_txt, media, group_name, mode, ref, admin_id)
+
+    monkeypatch.setattr(pipeline, "_run_generator", failing_generator)
+    a = asyncio.create_task(_run(chats, "A", f"[25.11.26, 10:00:00] +852 9000 0001: {msg}\n", "a"))
+    await started.wait()
+    b = asyncio.create_task(_run(chats, "B", f"[25.11.26, 10:02:00] +852 9000 0001: {msg}\n", "b"))
+    await asyncio.sleep(0.05)
+    release.set()
+    ra, rb = await asyncio.gather(a, b, return_exceptions=True)
+    assert isinstance(ra, RuntimeError)
+    assert [r[0] for r in runs] == ["B", "B"] and "5711/1A" in runs[0][2]
+    assert rb["reposts_waited"] == 1 and not pipeline._inflight
