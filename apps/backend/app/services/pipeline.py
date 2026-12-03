@@ -1071,8 +1071,12 @@ async def _next_upload(seen: set[str]):
                              "_id": {"$nin": [ObjectId(i) for i in seen]}}
     if _active_groups:
         query["group_name"] = {"$nin": list(_active_groups)}
-    # Missing/false sorts before true: live uploads before backfills.
-    nxt = await PipelineUpload.find(query).sort([("backfill", 1), ("received_at", 1)]).limit(1).to_list()
+    # Live uploads first, oldest first (a group's watermark moves forward in order). Then backfills,
+    # newest first: yesterday's gap matters more than last week's (Dec 2026, a 17 h backlog was moved
+    # to backfill so the current hour shows first).
+    nxt = await PipelineUpload.find({**query, "backfill": {"$ne": True}}).sort([("received_at", 1)]).limit(1).to_list()
+    if not nxt:
+        nxt = await PipelineUpload.find({**query, "backfill": True}).sort([("received_at", -1)]).limit(1).to_list()
     return nxt[0] if nxt else None
 
 

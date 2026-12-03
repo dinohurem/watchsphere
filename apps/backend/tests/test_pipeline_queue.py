@@ -285,3 +285,17 @@ async def test_startup_recovery_leaves_this_instances_running_uploads_alone(monk
     assert out["requeued"] == 1
     assert (await PipelineUpload.get(mine.id)).status == UploadStatus.PROCESSING
     assert (await PipelineUpload.get(left.id)).status == UploadStatus.RECEIVED
+
+
+@pytest.mark.asyncio
+async def test_backfills_run_newest_first_after_live(upload_db, fake_processing, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PIPELINE_WORKERS", 1)
+    await _upload("last-week", 9000, backfill=True)
+    await _upload("yesterday", 900, backfill=True)
+    await _upload("live-older", 20)
+    await _upload("live-newer", 5)
+    pipeline.kick_processing()
+    await pipeline._drain_task
+    assert fake_processing["order"] == ["live-older", "live-newer", "yesterday", "last-week"]
