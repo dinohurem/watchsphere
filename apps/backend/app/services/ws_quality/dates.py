@@ -12,6 +12,7 @@ Pure functions, no imports from the generator. The caller masks prices first.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
 
@@ -64,9 +65,21 @@ class DateRead:
         return self.month is not None and self.kind != "w"
 
 
+VINTAGE_FROM = 60  # two-digit years from here on are 19xx
+
+
+def expand_year(yy: int, now_year: Optional[int] = None) -> int:
+    """Two-digit year to four: up to next year it is this century ('02/26' = 2026); 60-99 is a vintage
+    card date ('10/92' = 1992, read as 2092 and dropped as a future date until Dec 2026). Anything between
+    stays a future year that the callers reject ('11/53' is a piece of a reference, not 1953)."""
+    if yy > 99:
+        return yy
+    pivot = ((now_year or datetime.utcnow().year) + 1) % 100
+    return 1900 + yy if yy >= VINTAGE_FROM and yy > pivot else 2000 + yy
+
+
 def _yr(raw: str) -> int:
-    y = int(raw)
-    return y if y > 99 else 2000 + y
+    return expand_year(int(raw))
 
 
 def _written_year(low: str) -> Optional[int]:

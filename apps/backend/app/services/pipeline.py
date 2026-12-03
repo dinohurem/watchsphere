@@ -57,6 +57,19 @@ _slots: dict = {}  # event loop → Semaphore(PIPELINE_WORKERS)
 _group_locks: dict = {}  # (event loop, group) → Lock
 _active_groups: set[str] = set()
 _drain_task: Optional[asyncio.Task] = None
+
+
+class _Claim:
+    """A message one worker is parsing right now; others wait for ``done`` instead of parsing it too."""
+
+    def __init__(self) -> None:
+        self.done = asyncio.Event()
+        self.ok = False
+
+
+_inflight: dict[str, _Claim] = {}  # message key -> the run parsing it
+# A worker waits at most this long for another run to finish a message; then it parses it itself.
+INFLIGHT_WAIT_SECONDS = 30 * 60
 # A restarted instance waits this long before taking over interrupted uploads, so
 # an old instance still finishing during a deploy is not processed twice.
 RECOVERY_DELAY_SECONDS = 30
@@ -962,6 +975,7 @@ def _slot() -> asyncio.Semaphore:
     if loop not in _slots:
         _slots.clear()
         _group_locks.clear()
+        _inflight.clear()
         _slots[loop] = asyncio.Semaphore(max(1, settings.PIPELINE_WORKERS))
     return _slots[loop]
 
@@ -1419,52 +1433,105 @@ async def _process_claimed(upload) -> dict:
     # Reposts: a message this dealer already posted (any group, last SEEN_DAYS) is not parsed
     # again; its offers are only refreshed, like the import does for a repost.
     messages = split_messages(filtered["text"])
-    seen = await _seen_keys([k for k in (message_key(m["sender"], m["body"]) for m in messages) if k])
-    fresh = [m for m in messages if message_key(m["sender"], m["body"]) not in seen]
-    reposts = [m for m in messages if message_key(m["sender"], m["body"]) in seen]
-    stats["reposts_refreshed_offers"], reparse = await _refresh_reposts(reposts)
-    if reparse:
-        # An old offer these lines no longer support: read the message again instead of keeping it alive.
-        again = {id(m) for m in reparse}
-        reposts = [m for m in reposts if id(m) not in again]
-        fresh = sorted(fresh + reparse, key=lambda m: m["ts"])
-    stats["reposts_skipped"] = len(reposts)
-    stats["reposts_reparsed"] = len(reparse)
-    if not fresh:
-        await _remember(reposts)
-        await _advance_watermark(state, filtered["last"])
-        stats["new_order_ids"] = []
-        return stats
-    filtered["text"] = "".join(l + "\n" for m in fresh for l in m["lines"])
-    filtered["attachments"] = [a for m in fresh for l in m["lines"] for a in
-                               ((x.group(1) or x.group(2) or "").strip() for x in _ATTACHED_RE.finditer(l)) if a]
-
-    media_zip = await _get(UPLOAD_BUCKET, upload.media_gridfs_id) if upload.media_gridfs_id else None
-    media = await asyncio.to_thread(_extract_media, media_zip, filtered["attachments"])
-    ref = filtered["last"] or datetime.utcnow()
-
+    keys = [message_key(m["sender"], m["body"]) for m in messages]
+    seen = await _seen_keys([k for k in keys if k])
+    # The same list arrives in 5-20 groups within minutes and the uploads run side by side: a
+    # message another worker is parsing right now waits for that run instead of being parsed again.
+    mine: dict[str, _Claim] = {}
+    fresh, reposts, waits = [], [], []
+    for m, k in zip(messages, keys):
+        if k and k in seen:
+            reposts.append(m)
+        elif k and k not in mine and k in _inflight:
+            waits.append((m, _inflight[k]))
+        else:
+            fresh.append(m)
+            if k and k not in mine:
+                mine[k] = _inflight[k] = _Claim()
+    loaded: dict[str, Any] = {}
     new_ids: list[str] = []
-    for mode in MODES:
-        run_id, buckets = await _run_generator(
-            filtered["text"], media, upload.group_name, mode, ref, str(admin.id))
-        # Rows matched without the AI would land in review and the watermark would
-        # move past them; wait for credit instead.
-        _raise_if_ai_exhausted()
-        upload.run_ids[mode] = run_id
-        ctx = {"group_name": upload.group_name, "upload_id": str(upload.id), "run_id": run_id}
-        mode_stats = await route_rows(buckets, mode, ctx, media, admin)
-        new_ids.extend(mode_stats.pop("new_order_ids", []))
-        stats["modes"][mode] = mode_stats
+    try:
+        stats["reposts_refreshed_offers"], reparse = await _refresh_reposts(reposts)
+        if reparse:
+            # An old offer these lines no longer support: read the message again instead of keeping it alive.
+            again = {id(m) for m in reparse}
+            reposts = [m for m in reposts if id(m) not in again]
+            fresh = sorted(fresh + reparse, key=lambda m: m["ts"])
+        stats["reposts_skipped"] = len(reposts)
+        stats["reposts_reparsed"] = len(reparse)
+        if fresh:
+            new_ids += await _parse_and_route(upload, fresh, filtered["last"], admin, stats, loaded)
+            await _remember(fresh)
+        for c in mine.values():
+            c.ok = True
+    finally:
+        # Never leave another worker waiting on a run that stopped.
+        for k, c in mine.items():
+            c.done.set()
+            if _inflight.get(k) is c:
+                del _inflight[k]
 
-    # Watermark only moves after both modes went through, and never back.
+    stats["reposts_waited"] = len(waits)
+    if waits:
+        done_by_other, parse_now = [], []
+        for m, claim in waits:
+            try:
+                await asyncio.wait_for(claim.done.wait(), INFLIGHT_WAIT_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+            (done_by_other if claim.ok else parse_now).append(m)
+        refreshed, reparse = await _refresh_reposts(done_by_other)
+        stats["reposts_refreshed_offers"] += refreshed
+        again = {id(m) for m in reparse}
+        parse_now = sorted(parse_now + reparse, key=lambda m: m["ts"])
+        if parse_now:
+            # The other run failed (or its reading no longer fits): read these lines here.
+            new_ids += await _parse_and_route(upload, parse_now, filtered["last"], admin, stats, loaded)
+        reposts += [m for m in done_by_other if id(m) not in again]
+        fresh += parse_now
+
+    # Watermark only moves after every message went through, and never back.
     await _advance_watermark(state, filtered["last"])
     await _remember(fresh + reposts)
 
     # One alert dispatch per import run, only for really new listings (spec §1.11).
-    await dispatch_new_listings_safe(new_ids)
+    if new_ids:
+        await dispatch_new_listings_safe(new_ids)
     stats["new_orders"] = len(new_ids)
     stats["new_order_ids"] = new_ids
     return stats
+
+
+async def _parse_and_route(upload, msgs: list[dict], last: Optional[datetime], admin, stats: dict,
+                           loaded: dict) -> list[str]:
+    """Run the generator (WTS and WTB) on these messages and route its rows; returns new order ids.
+    ``loaded`` keeps the media zip of the upload between calls."""
+    text = "".join(l + "\n" for m in msgs for l in m["lines"])
+    attachments = [a for m in msgs for l in m["lines"] for a in
+                   ((x.group(1) or x.group(2) or "").strip() for x in _ATTACHED_RE.finditer(l)) if a]
+    if "media_zip" not in loaded:
+        loaded["media_zip"] = await _get(UPLOAD_BUCKET, upload.media_gridfs_id) if upload.media_gridfs_id else None
+    media = await asyncio.to_thread(_extract_media, loaded["media_zip"], attachments)
+    ref = last or datetime.utcnow()
+
+    new_ids: list[str] = []
+    for mode in MODES:
+        run_id, buckets = await _run_generator(text, media, upload.group_name, mode, ref, str(admin.id))
+        # Rows matched without the AI would land in review and the watermark would
+        # move past them; wait for credit instead.
+        _raise_if_ai_exhausted()
+        upload.run_ids.setdefault(mode, run_id)
+        ctx = {"group_name": upload.group_name, "upload_id": str(upload.id), "run_id": run_id}
+        mode_stats = await route_rows(buckets, mode, ctx, media, admin)
+        new_ids.extend(mode_stats.pop("new_order_ids", []))
+        prev = stats["modes"].get(mode)
+        if prev is None:
+            stats["modes"][mode] = mode_stats
+        else:
+            for k, v in mode_stats.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(prev.get(k), (int, float)):
+                    prev[k] += v
+    return new_ids
 
 
 async def _advance_watermark(state, last: Optional[datetime]) -> None:

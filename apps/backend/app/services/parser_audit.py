@@ -20,6 +20,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
+from app.services.ws_quality.dates import expand_year
 from app.services import offer_dedupe
 from app.services import offer_lifecycle as lifecycle
 
@@ -117,8 +118,8 @@ def written_years(line: str) -> set[int]:
         years.add(2000 + int(m.group(1)))
     for m in _MONTH_YEAR.finditer(line or ""):
         y = m.group(2)
-        years.add(int(y) if len(y) == 4 else 2000 + int(y))
-    return {y for y in years if 1990 <= y <= 2035}
+        years.add(int(y) if len(y) == 4 else expand_year(int(y)))
+    return {y for y in years if 1960 <= y <= 2035}
 
 
 def has_n_month(line: str) -> bool:

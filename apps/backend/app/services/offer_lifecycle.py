@@ -24,6 +24,7 @@ from statistics import median
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from app.services.ws_quality import guard as _guard
+from app.services.ws_quality.dates import expand_year
 from app.services.ws_quality import lifecycle as _lifecycle
 
 logger = logging.getLogger(__name__)
@@ -121,10 +122,11 @@ def reading_matches_line(price: Optional[float], year: Optional[int], text: Opti
     if year:
         years = {int(m.group(1)) for m in _YEAR4_RE.finditer(t)}
         for m in _YEAR2_RE.finditer(t):
-            yy = m.group(1) or m.group(2)
-            if yy:
-                years.add(2000 + int(yy))
-        written = {y for y in years if 1990 <= y <= 2035}
+            if m.group(1):  # '22y'
+                years.add(2000 + int(m.group(1)))
+            elif m.group(2):  # '10/92' card date
+                years.add(expand_year(int(m.group(2))))
+        written = {y for y in years if 1960 <= y <= 2035}
         if written and year not in written:
             return False
     return True
