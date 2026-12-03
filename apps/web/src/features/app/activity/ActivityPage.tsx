@@ -6,7 +6,7 @@ import { Card, CountryCode, EmptyState, PageHeader, Pill, Skeleton } from '@/com
 import { useRefreshActivityBadge } from '@/hooks/useActivityUnread';
 import { cn } from '@/lib/utils';
 import { watchPath } from '@/lib/market/navigation';
-import { formatAge, formatPrice } from '@/lib/market/format';
+import { formatAge, formatPrice, shortCountryName } from '@/lib/market/format';
 import { api } from '@/services/api';
 
 import { groupByDay, toActivityEntries, type ActivityEntry } from './activityModel';
@@ -43,7 +43,7 @@ function ActivityRow({
         ? '/'
         : '–';
   const line2 = detailParts(entry);
-  const country = d.country_code ? null : d.country_name;
+  const country = d.country_code ? shortCountryName(d.country_code, d.country_name) : d.country_name;
 
   return (
     <div
@@ -56,9 +56,9 @@ function ActivityRow({
           onOpen(entry);
         }
       }}
-      className="flex cursor-pointer items-start gap-3 border-b border-ws-border px-4 py-4 last:border-b-0 hover:bg-ws-fill/50 sm:px-5"
+      className="flex cursor-pointer items-center gap-3 border-b border-ws-border px-4 py-4 last:border-b-0 hover:bg-ws-fill/50 sm:gap-4 sm:px-5"
     >
-      <div className="flex w-3 shrink-0 justify-center pt-5">
+      <div className="flex w-3 shrink-0 justify-center">
         {unread && <span className="h-2 w-2 rounded-full bg-ws-blue" aria-label="Unread" />}
       </div>
       <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-ws-fill">
@@ -76,30 +76,23 @@ function ActivityRow({
           )}
         >
           {d.ws_code || d.reference}
-          {d.brand || d.model ? (
-            <span className="ml-2 font-normal text-ws-grey">
-              {[d.brand, d.model].filter(Boolean).join(' ')}
-            </span>
-          ) : null}
         </p>
         {(d.country_code || country || line2) && (
-          <p className="mt-0.5 flex items-center gap-1.5 truncate text-[13px] text-ws-grey">
+          <p className="mt-0.5 flex items-center gap-1.5 truncate text-[14px] text-ws-text/75">
             {d.country_code && <CountryCode code={d.country_code} />}
             <span className="truncate">{[country, line2].filter(Boolean).join(' · ')}</span>
           </p>
         )}
-        <p className="mt-0.5 truncate text-[13px] text-ws-grey">
+        <p className="mt-0.5 truncate text-[14px] text-ws-text/75">
           {d.kind === 'wts' ? 'Price: ' : 'Target: '}
           <span className="font-bold text-ws-text">{priceValue}</span>
           {d.count > 1 && <span className="text-ws-grey/70"> · +{d.count - 1} more</span>}
         </p>
-        <div className="mt-2">
-          <Pill tone={d.kind} size="xs">
-            {d.kind.toUpperCase()}
-          </Pill>
-        </div>
       </div>
-      <div className="flex shrink-0 flex-col items-center pt-1">
+      <Pill tone={d.kind} size="xs" className="shrink-0">
+        {d.kind.toUpperCase()}
+      </Pill>
+      <div className="flex shrink-0 flex-col items-center sm:ml-6">
         <button
           type="button"
           aria-label="Chat with dealer"
