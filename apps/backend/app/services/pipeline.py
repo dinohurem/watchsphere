@@ -1404,6 +1404,9 @@ async def recover_interrupted_uploads(delay: float = RECOVERY_DELAY_SECONDS) -> 
     # Waiting uploads start now: the cleanups below took 15-30 min and nothing was processed
     # meanwhile (Dec 2026). Uploads a stopped instance left "processing" follow after them.
     kick_processing()
+    # The stale-upload sweep starts now too, not after the cleanups: its first pass (after
+    # STALE_SWEEP_SECONDS) requeues what the previous instance left behind.
+    _ensure_sweep(PipelineUpload, UploadStatus)
     # Before the worker starts adding items: collapse reposted review items
     # (delete-only first, so it also frees space while writes are blocked).
     try:
@@ -1436,7 +1439,6 @@ async def _recover(PipelineUpload, UploadStatus) -> dict:
     """Requeue uploads left "processing" by an instance that is gone: not claimed here and without
     a heartbeat in the last STALE_AFTER_SECONDS (no heartbeat at all = claimed by older code).
     Uploads another live instance is still running (deploy overlap) keep their fresh heartbeat."""
-    global _sweep_task
     coll = PipelineUpload.get_motor_collection()
     abandoned = {
         "status": UploadStatus.PROCESSING.value,
@@ -1454,9 +1456,15 @@ async def _recover(PipelineUpload, UploadStatus) -> dict:
         logger.warning("pipeline: recovery: %d abandoned upload(s) requeued, %d marked failed",
                        requeued.modified_count, gave_up.modified_count)
     kick_processing()
+    _ensure_sweep(PipelineUpload, UploadStatus)
+    return {"requeued": requeued.modified_count, "failed": gave_up.modified_count}
+
+
+def _ensure_sweep(PipelineUpload, UploadStatus) -> None:
+    """Start the periodic abandoned-upload sweep unless it already runs on this loop."""
+    global _sweep_task
     if _sweep_task is None or _sweep_task.done() or _sweep_task.get_loop() is not asyncio.get_running_loop():
         _sweep_task = asyncio.create_task(_sweep_abandoned(PipelineUpload, UploadStatus))
-    return {"requeued": requeued.modified_count, "failed": gave_up.modified_count}
 
 
 async def _sweep_abandoned(PipelineUpload, UploadStatus) -> None:
