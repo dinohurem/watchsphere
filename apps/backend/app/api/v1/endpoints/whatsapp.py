@@ -423,6 +423,16 @@ def _apply_reading(order: Order, reading: dict, side: str, now: datetime) -> Non
         order.first_seen_at = posted
 
 
+async def _stored_spellings(model, query: dict, codes: set[str]) -> list[str]:
+    """The WS codes as stored (mixed case, e.g. "126234 Blue Rom Jub") whose normalised form
+    is in ``codes``. The import compares codes stripped and uppercased, so a plain ``$in`` on
+    the row values could miss an order stored with other casing."""
+    if not codes:
+        return []
+    values = await model.get_motor_collection().distinct("ws_code", query)
+    return [v for v in values if isinstance(v, str) and v.strip().upper() in codes]
+
+
 async def import_order_rows(
     reader: list[dict],
     fieldnames: list[str],
@@ -464,8 +474,22 @@ async def import_order_rows(
     refreshed_ids: list[str] = []
     no_phone_rows: list[dict] = []
 
+    # Only the watches and offers of the WS codes in these rows are ever looked at: slots,
+    # guard reference prices, peer prices and recomputes are all per WS code. Loading every
+    # active/expired/held order (215k, Dec 2026) on each import used one full CPU core and
+    # ~1 GB per running import and capped the pipeline at ~64 uploads an hour.
+    row_codes = {
+        (r.get("WS-Code") or r.get("ws-code") or r.get("WS-code") or "").strip().upper()
+        for r in reader
+    } - {""}
+    order_statuses = [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value, OrderStatus.HELD.value]
+    watch_spellings = await _stored_spellings(Watch, {"status": "active"}, row_codes)
+    order_spellings = await _stored_spellings(Order, {"status": {"$in": order_statuses}}, row_codes)
+
     # Build cache for strict ws_code matching.
-    all_watches = await Watch.find(Watch.status == "active").to_list()
+    all_watches = await Watch.find(
+        Watch.status == "active", {"ws_code": {"$in": watch_spellings}}
+    ).to_list()
     watch_by_ws_code: dict[str, Watch] = {}
     for w in all_watches:
         if w.ws_code:
@@ -497,16 +521,18 @@ async def import_order_rows(
 
     # Existing offers by offer key (no price in it). Expired ones from the last
     # weeks are included so a repost brings the same offer back.
+    of_these_codes = {"ws_code": {"$in": order_spellings}}
     existing_orders = await Order.find(
-        Order.status == OrderStatus.ACTIVE,
+        Order.status == OrderStatus.ACTIVE, of_these_codes,
     ).to_list()
     revivable = await Order.find(
         Order.status == OrderStatus.EXPIRED,
         Order.created_at >= now - timedelta(days=lifecycle.REVIVE_WINDOW_DAYS),
+        of_these_codes,
     ).to_list()
     # Held offers (suspicious price, waiting on the Approval page): a repost refreshes them,
     # it must not create a second copy. They are no peers of anything (not in existing_orders).
-    held_orders = await Order.find(Order.status == OrderStatus.HELD).to_list()
+    held_orders = await Order.find(Order.status == OrderStatus.HELD, of_these_codes).to_list()
     # Offers by dealer slot (side, WS code, phone), oldest first, active ones last. Offers an
     # earlier clean-up superseded are never matched. Pending (new, not yet inserted) offers of this
     # import join their slot, so a line twice in one import is one offer.
