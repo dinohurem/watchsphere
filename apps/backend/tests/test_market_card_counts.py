@@ -125,3 +125,46 @@ def test_brand_tabs_are_cached_and_refreshed_in_the_background(monkeypatch):
     first, cached, stale, refreshed = _run(run())
     assert first == cached == stale == ["Rolex", "Patek Philippe"]
     assert refreshed == ["Patek Philippe", "Rolex"]
+
+
+def test_signal_ranking_is_cached_and_refreshed_in_the_background(monkeypatch):
+    from app.api.v1.endpoints import market_browse
+
+    ranking = [["A", "B"]]
+    calls = []
+
+    async def compute():
+        calls.append(1)
+        return list(ranking[0])
+
+    async def run():
+        first = await market_browse._cached_ranking(("all", "top_movers", "most"), compute)
+        again = await market_browse._cached_ranking(("all", "top_movers", "most"), compute)
+        assert len(calls) == 1
+        monkeypatch.setattr(market_browse, "RANKING_TTL_SECONDS", 0)
+        market_browse.clear_ranking_cache()
+        await market_browse._cached_ranking(("all", "top_movers", "most"), compute)
+        ranking[0] = ["B", "A"]
+        stale = await market_browse._cached_ranking(("all", "top_movers", "most"), compute)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return first, again, stale, market_browse._ranking_cache[("all", "top_movers", "most")][1]
+
+    first, again, stale, refreshed = _run(run())
+    assert first == again == stale == ["A", "B"]
+    assert refreshed == ["B", "A"]
+
+
+def test_empty_ranking_is_not_cached(monkeypatch):
+    from app.api.v1.endpoints import market_browse
+
+    results = [[], ["A"]]
+
+    async def compute():
+        return results.pop(0)
+
+    async def run():
+        return (await market_browse._cached_ranking(("k",), compute),
+                await market_browse._cached_ranking(("k",), compute))
+
+    assert _run(run()) == ([], ["A"])
