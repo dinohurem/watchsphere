@@ -5414,13 +5414,10 @@ async def process_generation(
     total_rows = (len(matched_rows) + len(needs_review_rows)
                   + len(not_in_database_rows) + len(matched_via_image_rows))
 
-    if run_id:
-        try:
-            await store_run_rows(run_id, structured_rows)
-        except Exception as e:
-            logger.error(f"process_generation: could not store structured rows for run {run_id}: {e}")
-
     return {
+        # In memory only: written to GridFS they were ~10 MB per run, read once and deleted, and the
+        # writes alone made ~27 GB of oplog a day and filled the Atlas disk (Dec 2026).
+        "structured_rows": structured_rows,
         "matched_csv": matched_csv,
         "needs_review_csv": needs_review_csv,
         "not_in_database_csv": not_in_database_csv,
@@ -5486,6 +5483,10 @@ async def _gridfs_get_text(file_id: str) -> str:
     return (await stream.read()).decode("utf-8")
 
 
+# Rows of pipeline runs, from the generator to the pipeline in the same process: run id -> rows.
+_run_rows: dict[str, dict] = {}
+
+
 async def store_run_rows(run_id, rows: dict[str, list[dict]]) -> str:
     """Store the per-run JSON rows in GridFS and link them on the run."""
     from beanie import PydanticObjectId
@@ -5504,6 +5505,9 @@ async def load_run_rows(run_id) -> dict[str, list[dict]]:
     from bson import ObjectId
     from app.models.wtb_wts import WtbWtsRun
     empty = {k: [] for k in BUCKETS}
+    kept = _run_rows.get(str(run_id))
+    if kept is not None:
+        return {k: list(kept.get(k) or []) for k in BUCKETS}
     run = await WtbWtsRun.get(PydanticObjectId(str(run_id)))
     if not run or not run.rows_json_gridfs_id:
         return empty
@@ -5517,6 +5521,8 @@ async def discard_run_rows(run_id) -> None:
     from beanie import PydanticObjectId
     from bson import ObjectId
     from app.models.wtb_wts import WtbWtsRun
+    if _run_rows.pop(str(run_id), None) is not None:
+        return
     run = await WtbWtsRun.get(PydanticObjectId(str(run_id)))
     if not run or not run.rows_json_gridfs_id:
         return
@@ -5585,6 +5591,10 @@ async def run_generator_on_export(
             txt_content=chat_txt, mode=gen_mode.value.upper(), ref_month=ref_month, ref_year=ref_year,
             group_name=group_name, media_archive=media_archive, run_id=str(run.id),
         )
+        # load_run_rows reads them, discard_run_rows drops them
+        _run_rows[str(run.id)] = result.get("structured_rows") or {k: [] for k in BUCKETS}
+        while len(_run_rows) > 200:  # a reader that failed before discarding: never grow without bound
+            _run_rows.pop(next(iter(_run_rows)))
         updates = {
             "status": RunStatus.COMPLETED,
             "completed_at": datetime.utcnow(),
