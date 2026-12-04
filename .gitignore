@@ -222,8 +222,7 @@ yarn-error.log*
 # Mac
 .DS_Store
 
-# NPM
-package-lock.json
+# NPM: package-lock.json is committed (builds install exactly the tested versions)
 
 # Expo prebuild / native output (use EAS build, not local Xcode project)
 ios/
