@@ -15,6 +15,7 @@ otherwise swallow these paths) – see ``app/api/v1/router.py``.
 - GET /market/detail/{ws_code}/retail  market_stats.retail_comparison
 """
 
+import asyncio
 import logging
 import re
 import time
@@ -234,9 +235,39 @@ async def market_cards(
     return {"items": await cards_for_watches(page), "total": len(ordered)}
 
 
+# The tab order counts every active order (2-10 s); it changes slowly, so it is kept a while.
+BRAND_TABS_TTL_SECONDS = 600
+_brand_tabs_cache: Optional[tuple[float, list]] = None
+_brand_tabs_refresh: Optional[asyncio.Task] = None
+
+
+def clear_brand_tabs_cache() -> None:
+    global _brand_tabs_cache, _brand_tabs_refresh
+    _brand_tabs_cache = None
+    _brand_tabs_refresh = None
+
+
 @router.get("/brand-tabs")
 async def brand_tabs(current_user: User = Depends(get_current_active_user)) -> Any:
     """Brand names for the tab row, most listed first ("All" is added by the client)."""
+    global _brand_tabs_refresh
+    if _brand_tabs_cache is None:
+        return list(await _refresh_brand_tabs())
+    expires, tabs = _brand_tabs_cache
+    if expires <= time.monotonic() and (_brand_tabs_refresh is None or _brand_tabs_refresh.done()):
+        _brand_tabs_refresh = asyncio.create_task(_refresh_brand_tabs())  # served stale meanwhile
+    return list(tabs)
+
+
+async def _refresh_brand_tabs() -> list:
+    global _brand_tabs_cache
+    tabs = await _compute_brand_tabs()
+    if tabs:
+        _brand_tabs_cache = (time.monotonic() + BRAND_TABS_TTL_SECONDS, tabs)
+    return tabs
+
+
+async def _compute_brand_tabs() -> list:
     coll = Watch.get_motor_collection()
     rows = await coll.aggregate([
         {"$match": _catalog_query()},

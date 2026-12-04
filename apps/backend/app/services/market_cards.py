@@ -10,7 +10,9 @@ medians / % changes). Until that module is importable the counts fall back to a 
 active orders and the percentages stay ``None``.
 """
 
+import asyncio
 import logging
+import time
 from typing import Iterable, Optional
 
 from beanie.operators import In
@@ -19,6 +21,19 @@ from app.models.order import Order, OrderStatus, OrderType
 from app.models.watch import Watch, WatchStatus
 
 logger = logging.getLogger(__name__)
+
+# Live WTS/WTB counts per ws_code, kept briefly: counting every active and expired order of the
+# 24 hottest watches took 3-4.5 s per Market page (Dec 2026, ~230k orders). A card may lag the
+# watch page by the offers of the last COUNT_TTL_SECONDS.
+COUNT_TTL_SECONDS = 60
+_count_cache: dict[str, tuple[float, dict]] = {}
+_refreshing: set[str] = set()
+_background: set = set()  # keeps the refresh tasks referenced until they finish
+
+
+def clear_count_cache() -> None:
+    _count_cache.clear()
+    _refreshing.clear()
 
 
 def watch_image(watch: Watch) -> tuple[Optional[str], Optional[str]]:
@@ -40,7 +55,7 @@ async def _fallback_counts(ws_codes: list[str]) -> dict[str, dict]:
     out = {c: empty_stats() for c in ws_codes}
     if not ws_codes:
         return out
-    live = await _live_counts(ws_codes)
+    live = await _cached_live_counts(ws_codes)
     for ws, counts in (live or {}).items():
         if ws in out:
             out[ws].update(counts)
@@ -69,6 +84,47 @@ async def _live_counts(ws_codes: list[str]) -> Optional[dict[str, dict]]:
     return counts
 
 
+async def _cached_live_counts(ws_codes: list[str]) -> Optional[dict[str, dict]]:
+    """``_live_counts`` with a per-code cache. Fresh codes come from the cache; codes never
+    counted are queried now; expired codes are served as they were and recounted in the
+    background, so only a cold start waits for the count. A failed query is not cached and
+    returns None as before."""
+    now = time.monotonic()
+    out: dict[str, dict] = {}
+    missing, stale = [], []
+    for code in ws_codes:
+        hit = _count_cache.get(code)
+        if hit is None:
+            missing.append(code)
+            continue
+        out[code] = hit[1]
+        if hit[0] <= now and code not in _refreshing:
+            stale.append(code)
+    if missing:
+        if await _refresh_counts(missing) is None:
+            return None
+        out.update({c: _count_cache[c][1] for c in missing})
+    if stale:
+        _refreshing.update(stale)
+        task = asyncio.create_task(_refresh_counts(stale))
+        _background.add(task)
+        task.add_done_callback(_background.discard)
+    return {c: v for c, v in out.items() if v}
+
+
+async def _refresh_counts(codes: list[str]) -> Optional[dict]:
+    try:
+        fresh = await _live_counts(codes)
+        if fresh is None:
+            return None
+        expires = time.monotonic() + COUNT_TTL_SECONDS
+        for code in codes:
+            _count_cache[code] = (expires, fresh.get(code, {}))
+        return fresh
+    finally:
+        _refreshing.difference_update(codes)
+
+
 async def stats_for(ws_codes: Iterable[str]) -> dict[str, dict]:
     codes = [c for c in dict.fromkeys(ws_codes) if c]
     if not codes:
@@ -86,7 +142,7 @@ async def stats_for(ws_codes: Iterable[str]) -> dict[str, dict]:
     # WTS/WTB counts are always live. The stored stats are only refreshed on imports, edits and
     # the daily run, so their counts drift as listings change; the watch page counts live orders,
     # and a card showing the stored number made the page count jump on open.
-    live = await _live_counts(codes)
+    live = await _cached_live_counts(codes)
     if live is not None:
         for c in codes:
             out[c]["wts_count"] = live.get(c, {}).get("wts_count", 0)

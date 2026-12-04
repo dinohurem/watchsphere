@@ -85,3 +85,16 @@ def api(db, admin_user):
 
     with TestClient(application) as client:
         yield client
+
+
+@pytest.fixture(autouse=True)
+def _clear_market_caches():
+    """Market counts and brand tabs are cached in memory; every test starts empty."""
+    from app.api.v1.endpoints import market_browse
+    from app.services import market_cards
+
+    market_cards.clear_count_cache()
+    market_browse.clear_brand_tabs_cache()
+    yield
+    market_cards.clear_count_cache()
+    market_browse.clear_brand_tabs_cache()
