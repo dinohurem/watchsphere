@@ -1,3 +1,4 @@
+import { Suspense } from 'react';
 import { NavLink, Outlet, Link } from 'react-router-dom';
 import { BarChart, Home, Inbox, ShieldCheck, UserCircle, type LucideIcon } from 'lucide-react';
 
@@ -19,6 +20,14 @@ const ACCOUNT = { to: '/app/account', label: 'Account', icon: UserCircle };
 
 export function Logo({ className }: { className?: string }) {
   return <img src="/logo.svg" alt="WatchSphere" className={cn('h-8 w-auto', className)} />;
+}
+
+function ContentLoader() {
+  return (
+    <div className="flex h-64 items-center justify-center" aria-label="Loading">
+      <div className="h-6 w-6 animate-spin rounded-full border-2 border-ws-border border-t-ws-blue" />
+    </div>
+  );
 }
 
 function Badge({ count }: { count: number }) {
@@ -125,7 +134,11 @@ export function AppShell() {
 
       <main className="pb-24 lg:pb-0 lg:pl-[240px]">
         <div className="mx-auto w-full max-w-[1280px] px-4 py-6 sm:px-6 lg:px-9 lg:py-7">
-          <Outlet />
+          {/* Its own loading boundary: a page whose code is still downloading shows a small
+              loader here instead of the whole app (sidebar included) blinking away. */}
+          <Suspense fallback={<ContentLoader />}>
+            <Outlet />
+          </Suspense>
         </div>
       </main>
 

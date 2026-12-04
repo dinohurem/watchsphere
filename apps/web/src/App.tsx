@@ -29,11 +29,16 @@ const loadWatch = () => import('./features/app/market/WatchPage')
 const HomePage = lazy(() => loadHome().then(m => ({ default: m.HomePage })))
 const MarketPage = lazy(() => loadMarket().then(m => ({ default: m.MarketPage })))
 const WatchPage = lazy(() => loadWatch().then(m => ({ default: m.WatchPage })))
-const RetailPricesPage = lazy(() => import('./features/app/market/RetailPricesPage').then(m => ({ default: m.RetailPricesPage })))
-const ActivityPage = lazy(() => import('./features/app/activity/ActivityPage').then(m => ({ default: m.ActivityPage })))
-const AlertsPage = lazy(() => import('./features/app/activity/AlertsPage').then(m => ({ default: m.AlertsPage })))
-const ChecksPage = lazy(() => import('./features/app/checks/ChecksPage').then(m => ({ default: m.ChecksPage })))
-const AccountPage = lazy(() => import('./features/app/account/AccountPage').then(m => ({ default: m.AccountPage })))
+const loadRetail = () => import('./features/app/market/RetailPricesPage')
+const loadActivity = () => import('./features/app/activity/ActivityPage')
+const loadAlerts = () => import('./features/app/activity/AlertsPage')
+const loadChecks = () => import('./features/app/checks/ChecksPage')
+const loadAccount = () => import('./features/app/account/AccountPage')
+const RetailPricesPage = lazy(() => loadRetail().then(m => ({ default: m.RetailPricesPage })))
+const ActivityPage = lazy(() => loadActivity().then(m => ({ default: m.ActivityPage })))
+const AlertsPage = lazy(() => loadAlerts().then(m => ({ default: m.AlertsPage })))
+const ChecksPage = lazy(() => loadChecks().then(m => ({ default: m.ChecksPage })))
+const AccountPage = lazy(() => loadAccount().then(m => ({ default: m.AccountPage })))
 const PaymentCallbackPage = lazy(() => import('./features/payment/pages/PaymentCallbackPage').then(m => ({ default: m.PaymentCallbackPage })))
 
 // Admin pages (each lazy-loaded individually instead of barrel import)
@@ -138,9 +143,11 @@ function App() {
   useEffect(() => {
     if (!isAuthenticated) return
     return whenIdle(() => {
-      void loadHome()
-      void loadMarket()
-      void loadWatch()
+      // Every section of the app shell, so no tab ever waits for its code.
+      for (const load of [loadHome, loadMarket, loadWatch, loadActivity, loadChecks, loadAccount,
+        loadAlerts, loadRetail]) {
+        void load()
+      }
     }, 3000)
   }, [isAuthenticated])
 
