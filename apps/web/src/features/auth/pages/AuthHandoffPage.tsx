@@ -14,7 +14,7 @@ export function AuthHandoffPage() {
   useEffect(() => {
     const redeemToken = async () => {
       const token = searchParams.get('token');
-      const redirect = searchParams.get('redirect') || '/app/profile/billing';
+      const redirect = searchParams.get('redirect') || '/app/account/billing';
 
       if (!token) {
         setError(t('auth.handoff.invalidLink'));

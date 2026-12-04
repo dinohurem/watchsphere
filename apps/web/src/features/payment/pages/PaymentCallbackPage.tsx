@@ -67,7 +67,7 @@ export function PaymentCallbackPage() {
   }, [searchParams, verifyAndActivateSubscription]);
 
   const handleContinue = () => {
-    navigate('/app/profile/billing');
+    navigate('/app/account/billing');
   };
 
   const handleGoHome = () => {
@@ -141,7 +141,7 @@ export function PaymentCallbackPage() {
 
           <div className="mt-8 space-y-3">
             <button
-              onClick={() => navigate('/app/profile/billing')}
+              onClick={() => navigate('/app/account/billing')}
               className="w-full px-6 py-3 bg-gray-900 text-white rounded-lg font-medium hover:bg-gray-800 transition-colors"
             >
               Try Again
@@ -175,7 +175,7 @@ export function PaymentCallbackPage() {
 
         <div className="mt-8 space-y-3">
           <button
-            onClick={() => navigate('/app/profile/billing')}
+            onClick={() => navigate('/app/account/billing')}
             className="w-full px-6 py-3 bg-gray-900 text-white rounded-lg font-medium hover:bg-gray-800 transition-colors"
           >
             Try Again

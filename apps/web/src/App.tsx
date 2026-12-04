@@ -1,6 +1,7 @@
 import { useEffect, useState, lazy, Suspense } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
-import { UserLayout } from './components/layout/UserLayout'
+import { AppShell } from './components/ws/AppShell'
+import { CurrencyProvider } from './contexts/CurrencyContext'
 import { AdminLayout } from './components/layout/AdminLayout'
 import { ProtectedRoute } from './features/auth/components/ProtectedRoute'
 import { AdminRoute } from './features/auth/components/AdminRoute'
@@ -12,7 +13,6 @@ import { V2Provider } from './contexts/V2Context'
 // --- Lazy-loaded page components ---
 
 // Auth pages
-const LoginPage = lazy(() => import('./features/auth/pages/LoginPage').then(m => ({ default: m.LoginPage })))
 const RegisterPage = lazy(() => import('./features/auth/pages/RegisterPage').then(m => ({ default: m.RegisterPage })))
 const OnboardingPage = lazy(() => import('./features/auth/pages/OnboardingPage').then(m => ({ default: m.OnboardingPage })))
 const AuthHandoffPage = lazy(() => import('./features/auth/pages/AuthHandoffPage').then(m => ({ default: m.AuthHandoffPage })))
@@ -20,26 +20,17 @@ const ForgotPasswordPage = lazy(() => import('./features/auth/pages/ForgotPasswo
 const VerifyResetCodePage = lazy(() => import('./features/auth/pages/VerifyResetCodePage').then(m => ({ default: m.VerifyResetCodePage })))
 const ResetPasswordPage = lazy(() => import('./features/auth/pages/ResetPasswordPage').then(m => ({ default: m.ResetPasswordPage })))
 
-// User pages
-const HomePage = lazy(() => import('./features/home/pages/HomePage').then(m => ({ default: m.HomePage })))
-const MarketPage = lazy(() => import('./features/market/pages/MarketPage').then(m => ({ default: m.MarketPage })))
-const FiltersPage = lazy(() => import('./features/market/pages/FiltersPage').then(m => ({ default: m.FiltersPage })))
-const WatchDetailsPage = lazy(() => import('./features/market/pages/WatchDetailsPage').then(m => ({ default: m.WatchDetailsPage })))
-const OrderDetailPage = lazy(() => import('./features/market/pages/OrderDetailPage').then(m => ({ default: m.OrderDetailPage })))
-const WatchlistPage = lazy(() => import('./features/watchlist/pages/WatchlistPage').then(m => ({ default: m.WatchlistPage })))
-const ChatPage = lazy(() => import('./features/chat/pages/ChatPage').then(m => ({ default: m.ChatPage })))
-const AIChatPage = lazy(() => import('./features/chat/pages/AIChatPage').then(m => ({ default: m.AIChatPage })))
-const UserProfilePage = lazy(() => import('./features/profile/pages/UserProfilePage').then(m => ({ default: m.UserProfilePage })))
-const ProfileSettingsPage = lazy(() => import('./features/profile/pages/ProfileSettingsPage').then(m => ({ default: m.ProfileSettingsPage })))
+// Signed-in app (redesign: same sections as the mobile app)
+const WelcomePage = lazy(() => import('./features/landing/pages/WelcomePage').then(m => ({ default: m.WelcomePage })))
+const HomePage = lazy(() => import('./features/app/home/HomePage').then(m => ({ default: m.HomePage })))
+const MarketPage = lazy(() => import('./features/app/market/MarketPage').then(m => ({ default: m.MarketPage })))
+const WatchPage = lazy(() => import('./features/app/market/WatchPage').then(m => ({ default: m.WatchPage })))
+const RetailPricesPage = lazy(() => import('./features/app/market/RetailPricesPage').then(m => ({ default: m.RetailPricesPage })))
+const ActivityPage = lazy(() => import('./features/app/activity/ActivityPage').then(m => ({ default: m.ActivityPage })))
+const AlertsPage = lazy(() => import('./features/app/activity/AlertsPage').then(m => ({ default: m.AlertsPage })))
+const ChecksPage = lazy(() => import('./features/app/checks/ChecksPage').then(m => ({ default: m.ChecksPage })))
+const AccountPage = lazy(() => import('./features/app/account/AccountPage').then(m => ({ default: m.AccountPage })))
 const PaymentCallbackPage = lazy(() => import('./features/payment/pages/PaymentCallbackPage').then(m => ({ default: m.PaymentCallbackPage })))
-const SocialSearchPage = lazy(() => import('./features/social/pages/SocialSearchPage').then(m => ({ default: m.SocialSearchPage })))
-const SocialFiltersPage = lazy(() => import('./features/social/pages/SocialFiltersPage').then(m => ({ default: m.SocialFiltersPage })))
-const NewsDetailsPage = lazy(() => import('./features/news/pages/NewsDetailsPage').then(m => ({ default: m.NewsDetailsPage })))
-const InventoryPage = lazy(() => import('./features/inventory/pages/InventoryPage').then(m => ({ default: m.InventoryPage })))
-const CreateListingPage = lazy(() => import('./features/inventory/pages/CreateListingPage').then(m => ({ default: m.CreateListingPage })))
-const SearchPage = lazy(() => import('./features/search/pages/SearchPage').then(m => ({ default: m.SearchPage })))
-const LandingPage = lazy(() => import('./features/landing/pages/LandingPage').then(m => ({ default: m.LandingPage })))
-const NotificationsPage = lazy(() => import('./features/notifications/pages/NotificationsPage').then(m => ({ default: m.NotificationsPage })))
 
 // Admin pages (each lazy-loaded individually instead of barrel import)
 const AdminDashboard = lazy(() => import('./features/admin/pages/AdminDashboard').then(m => ({ default: m.AdminDashboard })))
@@ -146,8 +137,8 @@ function App() {
     <Suspense fallback={<PageLoader />}>
       <Routes>
         {/* Public routes */}
-        <Route path="/" element={<LandingPage />} />
-        <Route path="/login" element={<LoginPage />} />
+        <Route path="/" element={<WelcomePage />} />
+        <Route path="/login" element={<WelcomePage />} />
         <Route path="/register" element={<RegisterPage />} />
         <Route path="/onboarding" element={<OnboardingPage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
@@ -196,37 +187,31 @@ function App() {
           <Route path="support" element={<AdminSupport />} />
         </Route>
 
-        {/* Protected user routes */}
+        {/* Signed-in app */}
         <Route
           path="/app"
           element={
             <ProtectedRoute>
-              <UserLayout />
+              <CurrencyProvider>
+                <AppShell />
+              </CurrencyProvider>
             </ProtectedRoute>
           }
         >
           <Route index element={<HomePage />} />
           <Route path="market" element={<MarketPage />} />
-          <Route path="market/filters" element={<FiltersPage />} />
-          <Route path="watch/:watchId" element={<WatchDetailsPage />} />
-          <Route path="order/:orderId" element={<OrderDetailPage />} />
-          <Route path="watchlist" element={<WatchlistPage />} />
-          <Route path="chat" element={<ChatPage />} />
-          <Route path="chat/:recipientId" element={<ChatPage />} />
-          <Route path="ai-assistant" element={<AIChatPage />} />
-          <Route path="social-search" element={<SocialSearchPage />} />
-          <Route path="social-search/filters" element={<SocialFiltersPage />} />
-          <Route path="inventory" element={<InventoryPage />} />
-          <Route path="inventory/create" element={<CreateListingPage />} />
-          <Route path="inventory/edit/:orderId" element={<CreateListingPage />} />
-          <Route path="search" element={<SearchPage />} />
-          <Route path="profile" element={<ProfileSettingsPage />} />
-          <Route path="profile/settings" element={<ProfileSettingsPage />} />
-          <Route path="profile/billing" element={<ProfileSettingsPage />} />
-          <Route path="profile/orders" element={<ProfileSettingsPage />} />
-          <Route path="user/:userId" element={<UserProfilePage />} />
-          <Route path="news/:newsId" element={<NewsDetailsPage />} />
-          <Route path="notifications" element={<NotificationsPage />} />
+          <Route path="market/:id" element={<WatchPage />} />
+          <Route path="market/:id/retail" element={<RetailPricesPage />} />
+          <Route path="activity" element={<ActivityPage />} />
+          <Route path="alerts" element={<AlertsPage />} />
+          <Route path="checks" element={<ChecksPage />} />
+          <Route path="checks/:tool" element={<ChecksPage />} />
+          <Route path="account/*" element={<AccountPage />} />
+          {/* Released iPhone builds open /app/profile/billing to subscribe */}
+          <Route path="profile/billing" element={<Navigate to="/app/account/billing" replace />} />
+          <Route path="profile/*" element={<Navigate to="/app/account" replace />} />
+          {/* Old web-only sections and bookmarks land on Home */}
+          <Route path="*" element={<Navigate to="/app" replace />} />
         </Route>
       </Routes>
     </Suspense>
