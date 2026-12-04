@@ -103,7 +103,14 @@ export async function prefetchMarket(
   queryClient: QueryClient,
   { signals = SIGNAL_VALUES, brands = [] as string[] } = {}
 ) {
-  const queue = [...signals.map((s) => signalParams(s)), ...brands.map((b) => brandParams(b))];
+  const queue = [
+    ...signals.map((s) => signalParams(s)),
+    // The Most / Least toggle of the retail options switches instantly too.
+    ...signals
+      .filter((s) => s === 'above_retail' || s === 'below_retail')
+      .map((s) => signalParams(s, 'least')),
+    ...brands.map((b) => brandParams(b)),
+  ];
   const worker = async () => {
     while (queue.length) {
       const params = queue.shift()!;

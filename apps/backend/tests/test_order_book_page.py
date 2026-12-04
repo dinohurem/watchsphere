@@ -45,7 +45,7 @@ async def _page(**kw):
     from app.api.v1.endpoints.orders import get_order_book_page
 
     args = dict(side="wts", range=None, sort="cheapest", locations=None, years=None, months=None,
-                highlight=None, offset=0, limit=30)
+                highlight=None, offset=0, limit=30, context=0)
     args.update(kw)
     return await get_order_book_page("126610LN", **args)
 
@@ -153,3 +153,17 @@ async def test_bad_params_are_422(db):
     for kw in ({"side": "x"}, {"sort": "x"}, {"range": "2W"}, {"years": "abc"}):
         with pytest.raises(HTTPException):
             await _page(**kw)
+
+
+@pytest.mark.asyncio
+async def test_highlight_window_starts_a_few_rows_above_the_marked_row(db):
+    for i in range(300):
+        await _o(1_000 + i)
+    far = await _o(1_199.5)                   # row 200 in cheapest order
+    page = await _page(highlight=str(far.id), context=3)
+    assert page.offset == 197 and page.highlight_index == 200
+    assert [e.id for e in page.items].index(str(far.id)) == 3
+    assert len(page.items) == 33 and page.has_more and page.summary is not None
+    # the rows above come with plain offset paging
+    above = await _page(offset=167, limit=30)
+    assert len(above.items) == 30 and above.items[-1].price == 1_196

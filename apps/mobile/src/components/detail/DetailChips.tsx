@@ -7,7 +7,7 @@
  * - CurrencyPickerSheet: the 9-currency picker (spec 0.2).
  */
 import React, { useRef, useState } from 'react';
-import { Modal, Pressable, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import Svg, { Path } from 'react-native-svg';
 
 import { PickerSheet } from '@/components/PickerSheet';
@@ -91,6 +91,16 @@ export function ChipMenu<T extends string>({
   onClose: () => void;
 }) {
   const { fonts } = useTheme();
+  const { height: screenH } = useWindowDimensions();
+  // Opens below the chip, or above it when the rest of the screen is too short (a short table
+  // left "All · All time" off-screen and unreachable).
+  const menuH = options.length * hp(44) + hp(4);
+  const below = anchor ? anchor.y + anchor.height + sp(6) : 0;
+  const top = anchor
+    ? below + menuH <= screenH - hp(24)
+      ? below
+      : Math.max(hp(48), anchor.y - sp(6) - menuH)
+    : 0;
   return (
     <Modal
       visible={anchor !== null}
@@ -101,7 +111,7 @@ export function ChipMenu<T extends string>({
     >
       <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
       {anchor ? (
-        <View style={[styles.menu, { left: anchor.x, top: anchor.y + anchor.height + sp(6) }]}>
+        <View style={[styles.menu, { left: anchor.x, top }]}>
           {options.map((option, index) => {
             const isSelected = option.value === selected;
             return (
