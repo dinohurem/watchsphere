@@ -291,7 +291,8 @@ function OrderRow({
       ref={rowRef}
       className={cn(
         'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 rounded-lg border-l-4 px-3 py-3.5 transition-colors duration-1000 md:grid-cols-[1.3fr_1fr_1.2fr_1.2fr_64px] md:gap-x-4',
-        highlighted && !fading ? 'border-ws-blue bg-ws-blue-light' : 'border-transparent',
+        // "!": the table's divide-* colour would otherwise paint over the left bar.
+        highlighted && !fading ? '!border-l-ws-blue bg-ws-blue-light' : '!border-l-transparent',
         order.expired && 'opacity-55'
       )}
     >

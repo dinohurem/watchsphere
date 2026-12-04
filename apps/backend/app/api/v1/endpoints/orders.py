@@ -579,8 +579,10 @@ async def get_order_book(
 
 BOOK_PAGE_SIZE = 30
 BOOK_PAGE_MAX = 100
-# A push / Activity link may point at a row far down the list; the first page then reaches it.
-BOOK_HIGHLIGHT_MAX = 500
+# A push / Activity link may point at a row far down the list (a 126500LN offer was row 802 of
+# 955): the first page then runs to it, so the marked row is always on screen. The cap only
+# guards against a runaway book.
+BOOK_HIGHLIGHT_MAX = 5000
 EU_COUNTRY_CODES = {
     "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT",
     "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE", "CH", "GB", "NO",

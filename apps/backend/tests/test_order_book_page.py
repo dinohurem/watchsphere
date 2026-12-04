@@ -123,6 +123,19 @@ async def test_highlight_extends_first_page_and_names_its_side(db):
 
 
 @pytest.mark.asyncio
+async def test_highlight_far_down_the_list_is_still_on_the_first_page(db):
+    for i in range(700):
+        await _o(1_000 + i)
+    far = await _o(99_000)                    # row 701 in cheapest order
+    page = await _page(highlight=str(far.id))
+    assert page.highlight_index == 700
+    assert str(far.id) in [e.id for e in page.items]
+    # the next page continues after it
+    nxt = await _page(highlight=str(far.id), offset=len(page.items))
+    assert nxt.items == [] and not page.has_more
+
+
+@pytest.mark.asyncio
 async def test_summary_counts_and_countries(db):
     await _o(10_000, country="HK")
     await _o(12_000, country="de")
