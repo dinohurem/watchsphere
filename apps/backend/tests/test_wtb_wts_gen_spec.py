@@ -741,8 +741,13 @@ def test_store_and_load_run_rows(monkeypatch):
             chat_txt=chat((HK, "WTS 126610LN N3 hkd 120k")), media=None, group_name="G1", mode="wts",
             ref_month=11, ref_year=2026, imported_by="pipeline")
         run = await WtbWtsRun.get(run_id)
-        assert run.status.value == "completed" and run.rows_json_gridfs_id
-        return await svc.load_run_rows(run_id)
+        # the rows stay in memory: no rows file is written (Dec 2026, they filled the Atlas disk)
+        assert run.status.value == "completed" and not run.rows_json_gridfs_id
+        assert not any(name.startswith("rows-") for name in store)
+        rows = await svc.load_run_rows(run_id)
+        await svc.discard_run_rows(run_id)
+        assert str(run_id) not in svc._run_rows
+        return rows
 
     monkeypatch.setattr(svc, "build_watch_index", _index_from_catalog)
     loaded = asyncio.run(scenario())
