@@ -5,7 +5,7 @@
  * "See all"), empty state H2, and Recently viewed (last 5, hidden when empty).
  * Trending news is removed.
  */
-import React, { useCallback, useRef } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import { RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View, InteractionManager } from 'react-native';
 import { router, useFocusEffect } from 'expo-router';
 
@@ -16,10 +16,11 @@ import { MarketCard, MarketCardSkeleton } from '@/components/market/MarketCard';
 import { SkeletonCrossFade } from '@/components/market/Shimmer';
 import { StaggerIn, useFirstAppearance } from '@/components/market/StaggerIn';
 import { UI } from '@/components/market/tokens';
+import { BRAND_TABS_KEY, fetchBrandTabs, prefetchMarket } from '@/components/market/marketQueries';
 import { MarketCardData, toCards, watchlistToCards } from '@/components/market/types';
 import { SubscriptionOverlay } from '@/components/SubscriptionOverlay';
 import { useTheme } from '@/contexts/ThemeContext';
-import { useCachedResource } from '@/hooks/useCachedResource';
+import { prefetchResource, useCachedResource } from '@/hooks/useCachedResource';
 import { api } from '@/services/api';
 import { fp, hp, wp, SCREEN_WIDTH } from '@/utils/responsive';
 
@@ -39,6 +40,18 @@ export default function HomeScreen() {
     const res = await api.get('/profile/recently-viewed');
     return toCards(res.data).slice(0, 5);
   });
+
+  // Market is the next tab most people open: load its tab row and default grid once Home is
+  // shown, so the first Market visit needs no request.
+  const homeReady = !!watchlist.data;
+  useEffect(() => {
+    if (!homeReady) return;
+    const task = InteractionManager.runAfterInteractions(() => {
+      void prefetchResource(BRAND_TABS_KEY, fetchBrandTabs);
+      void prefetchMarket({ signals: ['top_movers'] });
+    });
+    return () => task.cancel();
+  }, [homeReady]);
 
   const animateWatchlist = useFirstAppearance('home:watchlist', !!watchlist.data);
   const animateRecent = useFirstAppearance('home:recent', !!recent.data);

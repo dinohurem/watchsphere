@@ -411,6 +411,14 @@ async def startup():
         _asyncio.create_task(parser_audit_loop())
     except Exception as e:
         logger.warning(f"Startup: parser audit not scheduled: {e}")
+    # Card thumbnails for watches saved with only a full-size image (the Market grid loaded
+    # 1600 px photos into 236 px cards).
+    try:
+        import asyncio as _asyncio
+        from app.services.thumbnails import thumbnail_loop
+        _asyncio.create_task(thumbnail_loop())
+    except Exception as e:
+        logger.warning(f"Startup: thumbnail backfill not scheduled: {e}")
 
 app = Starlette(
     routes=[

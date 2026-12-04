@@ -1,3 +1,4 @@
+import logging
 from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel, ValidationError
@@ -18,6 +19,7 @@ def map_watch_to_order_condition(watch_condition: WatchCondition) -> OrderCondit
     return OrderCondition.USED
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 # Response Models
@@ -1116,10 +1118,22 @@ async def admin_create_watch(
         list_prices=_clean_list_prices(watch_data.list_prices),
         discontinued=watch_data.discontinued,
     )
+    if not watch.cover_image_thumbnail:
+        await _fill_thumbnail(watch)
 
     await watch.insert()
 
     return _admin_watch_dict(watch)
+
+
+async def _fill_thumbnail(watch: Watch) -> None:
+    """Card thumbnail for the watch's cover image; a failure leaves it to the periodic backfill."""
+    from app.services.thumbnails import fill_watch_thumbnail
+
+    try:
+        await fill_watch_thumbnail(watch)
+    except Exception as e:
+        logger.warning("thumbnail for watch %s not set: %s", watch.id, e)
 
 
 @router.patch("/admin/{watch_id}", response_model=WatchResponse)
@@ -1146,8 +1160,14 @@ async def admin_update_watch(
     if "discontinued" in update_data and update_data["discontinued"] is None:
         update_data["discontinued"] = False
 
+    cover_before = watch.cover_image
     for field, value in update_data.items():
         setattr(watch, field, value)
+    # A new cover image needs its own card thumbnail; the form sends only the full image URL.
+    if "cover_image_thumbnail" not in update_data and (
+        watch.cover_image != cover_before or not watch.cover_image_thumbnail
+    ):
+        await _fill_thumbnail(watch)
 
     # Set published_at if status changed to active
     if watch_update.status == WatchStatus.ACTIVE and not watch.published_at:

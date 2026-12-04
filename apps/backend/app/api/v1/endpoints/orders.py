@@ -374,6 +374,78 @@ async def _summary_in_eur(sell_orders, buy_orders):
     return ask, bid, (ask - bid if ask and bid else None)
 
 
+def _book_entry(order: Order, user_names_map: dict, user_whatsapp_map: dict) -> OrderBookEntry:
+    """One order book row as the apps show it."""
+    import re as re_mod
+
+    # Use order.user_name if available, otherwise lookup from user_names_map
+    user_name = order.user_name or user_names_map.get(order.user_id)
+    # Prefer order-level whatsapp_phone (set by admin), fall back to user profile
+    whatsapp_phone = order.whatsapp_phone or user_whatsapp_map.get(order.user_id)
+
+    # If year_raw is set (e.g., "2022+"), use it directly as date string.
+    # When no warranty date was extracted from the dealer message, return empty
+    # — don't fall back to the message timestamp (that was the "04/26 every row"
+    # bug where dateless listings displayed the export month).
+    year_raw = getattr(order, 'year_raw', None)
+    if year_raw:
+        # A year range goes out with an en dash: app builds up to 48 pass "2019-2021" to
+        # new Date() and showed it as "05/87" (Dec 2026).
+        date_str = re_mod.sub(r"^(\d{4})\s*[-/]\s*(\d{4})", r"\1–\2", year_raw)
+    elif order.year:
+        short_year = order.year % 100
+        if order.watch_month:
+            date_str = f"{order.watch_month:02d}.01.{short_year:02d}"
+        else:
+            # Bare year (no month) — emit just the 4-digit year so the
+            # frontend renders "2022" instead of fabricating "01/22".
+            date_str = f"{order.year}"
+    else:
+        date_str = ""
+
+    # Use condition_raw if available (e.g., "Unworn only"), otherwise use enum value
+    condition_raw = getattr(order, 'condition_raw', None)
+    condition_str = condition_raw if condition_raw else (order.condition.value if order.condition else None)
+
+    # Enforce WTB display vocabulary: WTB orders may ONLY show
+    # "Only Unworn" or "Can be Used". Map any leaked WTS labels
+    # (legacy rows, raw text without normalization) to the WTB pair.
+    if order.order_type == OrderType.BUY:
+        cond_lower = (condition_str or "").lower()
+        if "unworn" in cond_lower or "new" in cond_lower or "bnib" in cond_lower:
+            condition_str = "Only Unworn"
+        elif cond_lower:
+            condition_str = "Can be Used"
+
+    remarks = getattr(order, 'remarks', None)
+
+    return OrderBookEntry(
+        id=str(order.id),
+        date=date_str,
+        condition=condition_str,
+        price=order.price,
+        currency=order.currency,
+        country_code=order.country_code,
+        country_name=order.country_name,
+        has_box=order.has_box,
+        has_papers=order.has_papers,
+        user_id=order.user_id,
+        user_name=user_name,
+        whatsapp_phone=whatsapp_phone,
+        remarks=remarks,
+        created_at=order.created_at,
+        ws_code=order.ws_code,
+        year=order.year,
+        watch_month=order.watch_month,
+        year_raw=year_raw,
+        condition_raw=condition_raw,
+        firm_order=bool(getattr(order, 'firm_order', False)),
+        usd_price=order.usd_price,
+        first_seen_at=order.first_seen_at,
+        expired=order.status == OrderStatus.EXPIRED,
+    )
+
+
 # "1W" stays accepted for app builds that still send it; 10D is the default.
 BOOK_RANGE_DAYS = {"10D": 10, "1W": 7, "1M": 30, "3M": 90, "1Y": 365, "ALL": None}
 
@@ -449,74 +521,8 @@ async def get_order_book(
         user_names_map = {str(u.id): u.name for u in users}
         user_whatsapp_map = {str(u.id): u.whatsapp_phone for u in users if u.whatsapp_phone}
 
-    # Format orders for response
     def format_order(order: Order) -> OrderBookEntry:
-        # Use order.user_name if available, otherwise lookup from user_names_map
-        user_name = order.user_name or user_names_map.get(order.user_id)
-        # Prefer order-level whatsapp_phone (set by admin), fall back to user profile
-        whatsapp_phone = order.whatsapp_phone or user_whatsapp_map.get(order.user_id)
-
-        # If year_raw is set (e.g., "2022+"), use it directly as date string.
-        # When no warranty date was extracted from the dealer message, return empty
-        # — don't fall back to the message timestamp (that was the "04/26 every row"
-        # bug where dateless listings displayed the export month).
-        year_raw = getattr(order, 'year_raw', None)
-        if year_raw:
-            # A year range goes out with an en dash: app builds up to 48 pass "2019-2021" to
-            # new Date() and showed it as "05/87" (Dec 2026).
-            date_str = re_mod.sub(r"^(\d{4})\s*[-/]\s*(\d{4})", r"\1–\2", year_raw)
-        elif order.year:
-            short_year = order.year % 100
-            if order.watch_month:
-                date_str = f"{order.watch_month:02d}.01.{short_year:02d}"
-            else:
-                # Bare year (no month) — emit just the 4-digit year so the
-                # frontend renders "2022" instead of fabricating "01/22".
-                date_str = f"{order.year}"
-        else:
-            date_str = ""
-
-        # Use condition_raw if available (e.g., "Unworn only"), otherwise use enum value
-        condition_raw = getattr(order, 'condition_raw', None)
-        condition_str = condition_raw if condition_raw else (order.condition.value if order.condition else None)
-
-        # Enforce WTB display vocabulary: WTB orders may ONLY show
-        # "Only Unworn" or "Can be Used". Map any leaked WTS labels
-        # (legacy rows, raw text without normalization) to the WTB pair.
-        if order.order_type == OrderType.BUY:
-            cond_lower = (condition_str or "").lower()
-            if "unworn" in cond_lower or "new" in cond_lower or "bnib" in cond_lower:
-                condition_str = "Only Unworn"
-            elif cond_lower:
-                condition_str = "Can be Used"
-
-        remarks = getattr(order, 'remarks', None)
-
-        return OrderBookEntry(
-            id=str(order.id),
-            date=date_str,
-            condition=condition_str,
-            price=order.price,
-            currency=order.currency,
-            country_code=order.country_code,
-            country_name=order.country_name,
-            has_box=order.has_box,
-            has_papers=order.has_papers,
-            user_id=order.user_id,
-            user_name=user_name,
-            whatsapp_phone=whatsapp_phone,
-            remarks=remarks,
-            created_at=order.created_at,
-            ws_code=order.ws_code,
-            year=order.year,
-            watch_month=order.watch_month,
-            year_raw=year_raw,
-            condition_raw=condition_raw,
-            firm_order=bool(getattr(order, 'firm_order', False)),
-            usd_price=order.usd_price,
-            first_seen_at=order.first_seen_at,
-            expired=order.status == OrderStatus.EXPIRED,
-        )
+        return _book_entry(order, user_names_map, user_whatsapp_map)
 
     formatted_buy = [format_order(o) for o in buy_orders]
     formatted_sell = [format_order(o) for o in sell_orders]
@@ -562,6 +568,284 @@ async def get_order_book(
         wts_count_all_time=wts_all_time,
         wtb_count_all_time=wtb_all_time,
         range=rng,
+    )
+
+
+# ---- Paged order book (watch detail table) ---------------------------------------------------
+#
+# The detail screens used to download every listing of a watch (limit=5000, often 500+ rows,
+# ~300 KB) and filter, sort and page them on the phone. /book-page does the same work on the
+# server and returns one page of 30 rows, so a watch opens with only the rows it shows.
+
+BOOK_PAGE_SIZE = 30
+BOOK_PAGE_MAX = 100
+# A push / Activity link may point at a row far down the list (a 126500LN offer was row 802 of
+# 955): the first page then runs to it, so the marked row is always on screen. The cap only
+# guards against a runaway book.
+BOOK_HIGHLIGHT_MAX = 5000
+EU_COUNTRY_CODES = {
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT",
+    "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE", "CH", "GB", "NO",
+}
+_BOOK_PAGE_FIELDS = {
+    "_id": 1, "status": 1, "price": 1, "currency": 1, "usd_price": 1, "created_at": 1,
+    "country_code": 1, "year": 1, "watch_month": 1, "year_raw": 1,
+}
+
+
+class OrderBookPage(BaseModel):
+    """One page of one side of a watch's order book."""
+    reference: str
+    side: str
+    items: List[OrderBookEntry]
+    offset: int
+    limit: int
+    # Rows after every filter: the length of the whole scrollable list.
+    total: int
+    has_more: bool
+    # Rows on this side in the range before the location / year / period filters, so the app
+    # can tell "nothing in this period" from "no listings yet".
+    side_total: int
+    # Position of the first highlighted row in the list (None when absent).
+    highlight_index: Optional[int] = None
+    # Side that holds a highlighted row (first page only), for links opened without a side.
+    highlight_side: Optional[str] = None
+    # First page only: the numbers around the table.
+    summary: Optional[dict] = None
+
+
+def _csv(value: Optional[str]) -> list[str]:
+    return [p.strip() for p in (value or "").split(",") if p.strip()]
+
+
+def _csv_ints(value: Optional[str], name: str) -> list[int]:
+    try:
+        return [int(p) for p in _csv(value)]
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"{name} must be comma-separated numbers")
+
+
+def book_row_month_year(row: dict) -> tuple[Optional[int], Optional[int]]:
+    """(month, year) of a row's watch date, as the table shows it.
+
+    "2022" / "2022+" carry a year only and a range ("2019-2021") neither, like the apps'
+    Year filter always did."""
+    import re as re_mod
+
+    raw = (row.get("year_raw") or "").strip()
+    if raw:
+        bare = re_mod.match(r"^(\d{4})\+?$", raw)
+        if bare:
+            return None, int(bare.group(1))
+        if re_mod.match(r"^\d{4}\s*[-–/]\s*\d{4}", raw):
+            return None, None
+    year = row.get("year")
+    if not year:
+        return None, None
+    return (row.get("watch_month") or None), int(year)
+
+
+def arrange_book_rows(
+    rows: list[dict],
+    *,
+    rates: dict,
+    sort: str,
+    days: Optional[int],
+    locations: list[str],
+    years: list[int],
+    months: list[int],
+    highlight: set[str],
+    now: Optional[datetime] = None,
+) -> list[dict]:
+    """Filter and order the rows exactly as the detail table did on the phone."""
+    from app.services import fx
+
+    now = now or datetime.utcnow()
+    wanted = {loc.upper() for loc in locations}
+    out = []
+    for row in rows:
+        rid = str(row["_id"])
+        if wanted:
+            code = (row.get("country_code") or "us").upper()
+            if not (code in wanted or ("EU" in wanted and code in EU_COUNTRY_CODES)):
+                continue
+        if years or months:
+            month, year = book_row_month_year(row)
+            if years and (year is None or year not in years):
+                continue
+            if months and (month is None or month not in months):
+                continue
+        created = row.get("created_at")
+        if days is not None and rid not in highlight and created is not None:
+            if now - created > timedelta(days=days):
+                continue
+        out.append(row)
+
+    def usd(row: dict) -> Optional[float]:
+        price = row.get("price")
+        if price is None:
+            return None
+        value = fx.convert(price, row.get("currency") or "EUR", "USD", rates)
+        return value if value is not None else row.get("usd_price")
+
+    def expired(row: dict) -> int:
+        return int(row.get("status") == OrderStatus.EXPIRED.value)
+
+    # The id breaks ties (same price, same import time), so pages never overlap or skip a row.
+    if sort == "newest":
+        out.sort(key=lambda r: (expired(r), -(r["created_at"].timestamp() if r.get("created_at") else 0),
+                                str(r["_id"])))
+    else:
+        out.sort(key=lambda r: (expired(r), (p := usd(r)) is None, p or 0, str(r["_id"])))
+    return out
+
+
+async def _book_summary(ws_code: str, watch: Optional[Watch]) -> dict:
+    """Lowest ask / highest bid (active offers only), all-time counts and the countries."""
+    sell_sort = [("usd_price", 1), ("price", 1)]
+    buy_sort = [("usd_price", -1), ("price", -1)]
+    active = {"ws_code": ws_code, "status": OrderStatus.ACTIVE.value}
+    best_sell = await Order.find({**active, "order_type": OrderType.SELL.value}).sort(sell_sort).limit(10).to_list()
+    best_buy = await Order.find({**active, "order_type": OrderType.BUY.value}).sort(buy_sort).limit(10).to_list()
+    lowest_ask_eur, highest_bid_eur, spread_eur = await _summary_in_eur(best_sell, best_buy)
+    wts = await Order.find({**active, "order_type": OrderType.SELL.value}).count()
+    wtb = await Order.find({**active, "order_type": OrderType.BUY.value}).count()
+    if watch and watch.ws_code:
+        try:
+            from app.services.market_cards import stats_for
+
+            st = (await stats_for([watch.ws_code])).get(watch.ws_code) or {}
+            wts = int(st.get("wts_count", wts) or 0)
+            wtb = int(st.get("wtb_count", wtb) or 0)
+        except Exception as e:
+            logger.warning("order book page: all-time counts fell back to totals: %s", e)
+    countries = await Order.get_motor_collection().aggregate([
+        {"$match": {"ws_code": ws_code, "status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value]}}},
+        {"$group": {"_id": {"$toUpper": {"$ifNull": ["$country_code", "US"]}},
+                    "name": {"$first": "$country_name"}}},
+    ]).to_list(length=None)
+    return {
+        "brand": watch.brand if watch else "",
+        "model": watch.model if watch else "",
+        "lowest_ask": best_sell[0].price if best_sell else None,
+        "lowest_ask_currency": best_sell[0].currency if best_sell else None,
+        "highest_bid": best_buy[0].price if best_buy else None,
+        "highest_bid_currency": best_buy[0].currency if best_buy else None,
+        "lowest_ask_eur": lowest_ask_eur,
+        "highest_bid_eur": highest_bid_eur,
+        "spread_eur": spread_eur,
+        "wts_count_all_time": wts,
+        "wtb_count_all_time": wtb,
+        "countries": sorted(
+            ({"code": c["_id"], "name": c.get("name") or c["_id"]} for c in countries if c["_id"]),
+            key=lambda c: c["name"],
+        ),
+    }
+
+
+async def _find_book_watch(code: str) -> Optional[Watch]:
+    """The catalogue watch for a ws_code: exact (indexed) first, then case-insensitive."""
+    import re as re_mod
+
+    watch = await Watch.find_one({"ws_code": code})
+    if watch:
+        return watch
+    return await Watch.find_one({"ws_code": {"$regex": f"^{re_mod.escape(code)}$", "$options": "i"}})
+
+
+@router.get("/book-page/{reference:path}", response_model=OrderBookPage)
+async def get_order_book_page(
+    reference: str,
+    side: str = Query(..., description="wts (sell offers) | wtb (buy requests)"),
+    range: Optional[str] = Query(default=None, description="10D | 1M | 3M | 1Y | ALL; default 10D"),
+    sort: str = Query(default="cheapest", description="cheapest | newest"),
+    locations: Optional[str] = Query(default=None, description="Country codes, comma-separated; EU = all of Europe"),
+    years: Optional[str] = Query(default=None, description="Watch years, comma-separated"),
+    months: Optional[str] = Query(default=None, description="Watch months 1-12, comma-separated"),
+    highlight: Optional[str] = Query(default=None, description="Order ids to keep visible, comma-separated"),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=BOOK_PAGE_SIZE, ge=1, le=BOOK_PAGE_MAX),
+) -> Any:
+    """One page of a watch's WTS or WTB table, filtered and sorted on the server.
+
+    Same rows and order as the full book the apps filtered themselves: active offers first,
+    expired offers of the period below them; ``cheapest`` compares prices across currencies.
+    Offset 0 also returns ``summary`` (best prices, counts, countries)."""
+    from app.services import fx
+
+    side = side.lower()
+    if side not in ("wts", "wtb"):
+        raise HTTPException(status_code=422, detail="side must be 'wts' or 'wtb'")
+    sort = sort.lower()
+    if sort not in ("cheapest", "newest"):
+        raise HTTPException(status_code=422, detail="sort must be 'cheapest' or 'newest'")
+    rng = (range or "").upper() or BOOK_DEFAULT_RANGE
+    if rng not in BOOK_RANGE_DAYS:
+        raise HTTPException(status_code=422, detail=f"range must be one of {', '.join(BOOK_RANGE_DAYS)}")
+    days = BOOK_RANGE_DAYS[rng]
+    year_list = _csv_ints(years, "years")
+    month_list = _csv_ints(months, "months")
+    highlight_ids = set(_csv(highlight))
+
+    watch = await _find_book_watch(reference)
+    ws_code = watch.ws_code if watch and watch.ws_code else reference
+    order_type = OrderType.SELL.value if side == "wts" else OrderType.BUY.value
+
+    expired: dict = {"status": OrderStatus.EXPIRED.value, "superseded_by": None}
+    if days is not None:
+        expired["created_at"] = {"$gte": datetime.utcnow() - timedelta(days=days)}
+    query = {"ws_code": ws_code, "order_type": order_type,
+             "$or": [{"status": OrderStatus.ACTIVE.value}, expired]}
+    rows = await Order.get_motor_collection().find(query, _BOOK_PAGE_FIELDS).to_list(length=None)
+
+    rates = await fx.load_rates()
+    arranged = arrange_book_rows(
+        rows, rates=rates, sort=sort, days=days, locations=_csv(locations),
+        years=year_list, months=month_list, highlight=highlight_ids,
+    )
+    highlight_index = next(
+        (i for i, r in enumerate(arranged) if str(r["_id"]) in highlight_ids), None)
+    page_limit = limit
+    if offset == 0 and highlight_index is not None:
+        page_limit = min(max(limit, highlight_index + limit), BOOK_HIGHLIGHT_MAX)
+    page_ids = [r["_id"] for r in arranged[offset:offset + page_limit]]
+
+    docs = {o.id: o for o in await Order.find({"_id": {"$in": page_ids}}).to_list()}
+    page = [docs[i] for i in page_ids if i in docs]
+    need_names = [o.user_id for o in page if not o.user_name and o.user_id]
+    names: dict = {}
+    phones: dict = {}
+    if need_names:
+        valid = [PydanticObjectId(u) for u in set(need_names) if PydanticObjectId.is_valid(u)]
+        for u in await User.find({"_id": {"$in": valid}}).to_list():
+            names[str(u.id)] = u.name
+            if u.whatsapp_phone:
+                phones[str(u.id)] = u.whatsapp_phone
+
+    highlight_side = None
+    summary = None
+    if offset == 0:
+        if highlight_ids:
+            valid_ids = [PydanticObjectId(h) for h in highlight_ids if PydanticObjectId.is_valid(h)]
+            marked = await Order.get_motor_collection().find_one(
+                {"_id": {"$in": valid_ids}}, {"order_type": 1})
+            if marked:
+                highlight_side = "wtb" if marked.get("order_type") == OrderType.BUY.value else "wts"
+        summary = await _book_summary(ws_code, watch)
+
+    end = offset + len(page_ids)
+    return OrderBookPage(
+        reference=reference,
+        side=side,
+        items=[_book_entry(o, names, phones) for o in page],
+        offset=offset,
+        limit=page_limit,
+        total=len(arranged),
+        has_more=end < len(arranged),
+        side_total=len(rows),
+        highlight_index=highlight_index,
+        highlight_side=highlight_side,
+        summary=summary,
     )
 
 

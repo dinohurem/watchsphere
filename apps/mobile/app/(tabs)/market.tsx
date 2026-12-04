@@ -6,7 +6,7 @@
  * Collection → Model → Reference buttons. 2-column card grid, no prices, no badges.
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { FlatList, RefreshControl, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { FlatList, InteractionManager, RefreshControl, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 import { AppHeader } from '@/components/market/AppHeader';
 import { GuideTarget } from '@/contexts/GuideContext';
@@ -16,7 +16,19 @@ import { MarketCard, MarketCardSkeleton } from '@/components/market/MarketCard';
 import { SkeletonCrossFade } from '@/components/market/Shimmer';
 import { StaggerIn, useFirstAppearance } from '@/components/market/StaggerIn';
 import { UI } from '@/components/market/tokens';
-import { MarketCardData, toCards } from '@/components/market/types';
+import {
+  BRAND_TABS_KEY,
+  CardsPage,
+  cardsCacheKey,
+  cardsParams,
+  Direction,
+  fetchBrandTabs,
+  fetchCardsPage,
+  prefetchMarket,
+  Signal,
+  SIGNAL_VALUES,
+} from '@/components/market/marketQueries';
+import { MarketCardData } from '@/components/market/types';
 import { PickerOption, PickerSheet } from '@/components/PickerSheet';
 import { SubscriptionOverlay } from '@/components/SubscriptionOverlay';
 import { useTheme } from '@/contexts/ThemeContext';
@@ -24,14 +36,10 @@ import { useCachedResource } from '@/hooks/useCachedResource';
 import { api } from '@/services/api';
 import { fp, hp, sp, wp, SCREEN_WIDTH } from '@/utils/responsive';
 
-const PAGE_SIZE = 40;
 const H_PADDING = wp(16);
 const GAP = wp(12);
 const CARD_WIDTH = (SCREEN_WIDTH - H_PADDING * 2 - GAP) / 2;
 
-type Signal =
-  'top_movers' | 'most_requested' | 'rising' | 'falling' | 'above_retail' | 'below_retail';
-type Direction = 'most' | 'least';
 
 /** M2.1 – fixed order and subtitles. */
 const SIGNALS: PickerOption<Signal>[] = [
@@ -52,11 +60,6 @@ interface CollectionFacet {
   model_count: number;
 }
 
-interface CardsPage {
-  items: MarketCardData[];
-  total: number;
-}
-
 export default function MarketScreen() {
   const { fonts } = useTheme();
   const [brand, setBrand] = useState<string | null>(null);
@@ -75,32 +78,28 @@ export default function MarketScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
 
   // Brand tab row
-  const brandTabs = useCachedResource<string[]>('market:brand-tabs', async () => {
-    const res = await api.get('/market/brand-tabs');
-    const list = Array.isArray(res.data) ? res.data : res.data?.items;
-    return Array.isArray(list) ? list.map(String) : [];
-  });
+  const brandTabs = useCachedResource<string[]>(BRAND_TABS_KEY, fetchBrandTabs);
 
   // Query for the card grid
-  const params = useMemo(() => {
-    const p: Record<string, string | number> = { limit: PAGE_SIZE };
-    if (brand) {
-      p.brand = brand;
-      if (collection) p.collection = collection;
-      if (model) p.model = model;
-      if (reference) p.reference = reference;
-    } else {
-      p.signal = signal;
-      if (signal === 'above_retail' || signal === 'below_retail') p.direction = direction;
-    }
-    return p;
-  }, [brand, collection, model, reference, signal, direction]);
-  const cacheKey = `market:cards:${JSON.stringify(params)}`;
+  const params = useMemo(
+    () => cardsParams({ brand, collection, model, reference, signal, direction }),
+    [brand, collection, model, reference, signal, direction]
+  );
+  const cacheKey = cardsCacheKey(params);
 
-  const cards = useCachedResource<CardsPage>(cacheKey, async () => {
-    const res = await api.get('/market/cards', { params: { ...params, offset: 0 } });
-    return { items: toCards(res.data), total: Number(res.data?.total ?? 0) };
-  });
+  const cards = useCachedResource<CardsPage>(cacheKey, () => fetchCardsPage(params));
+
+  // Once the first grid is shown, load the other "Show" options and the first brand tabs after
+  // the current animations, so switching to them shows cards at once.
+  const gridReady = !!cards.data;
+  const tabList = brandTabs.data;
+  useEffect(() => {
+    if (!gridReady) return;
+    const task = InteractionManager.runAfterInteractions(() => {
+      void prefetchMarket({ signals: SIGNAL_VALUES, brands: (tabList ?? []).slice(0, 6) });
+    });
+    return () => task.cancel();
+  }, [gridReady, tabList]);
 
   useEffect(() => {
     setExtra([]);
@@ -114,10 +113,7 @@ export default function MarketScreen() {
     if (loadingMore || !cards.data || items.length >= total) return;
     setLoadingMore(true);
     try {
-      const res = await api.get('/market/cards', {
-        params: { ...params, offset: items.length },
-      });
-      const next = toCards(res.data);
+      const next = (await fetchCardsPage(params, items.length)).items;
       setExtra((prev) => [...prev, ...next]);
     } catch {
       // keep what we have
@@ -285,6 +281,9 @@ export default function MarketScreen() {
             showsVerticalScrollIndicator={false}
             onEndReached={loadMore}
             onEndReachedThreshold={0.6}
+            initialNumToRender={8}
+            maxToRenderPerBatch={8}
+            windowSize={9}
             refreshControl={
               <RefreshControl
                 refreshing={cards.refreshing}

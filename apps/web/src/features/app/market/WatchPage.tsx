@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Bell, ChevronRight, MessageCircle, Search, Star, X } from 'lucide-react';
 import {
@@ -37,12 +37,11 @@ import { cn } from '@/lib/utils';
 import { api } from '@/services/api';
 
 import { AlertsModal } from './AlertsModal';
-import { ALL_COUNTRIES, EU_COUNTRY_CODES, MAIN_LOCATIONS } from './countries';
+import { ALL_COUNTRIES, MAIN_LOCATIONS } from './countries';
 import { fetchAlertsForWatch, type WatchAlert } from './alertModel';
 import {
   DEFAULT_TABLE_PERIOD,
   TABLE_PERIODS,
-  TABLE_PERIOD_DAYS,
   type OrderBookItem,
   type PriceTrend,
   type RetailComparison,
@@ -119,6 +118,37 @@ function toOrder(o: any): OrderBookItem {
   };
 }
 
+type BookSide = 'wts' | 'wtb';
+
+interface BookSummary {
+  wts_count_all_time: number;
+  wtb_count_all_time: number;
+}
+
+interface BookPage {
+  items: OrderBookItem[];
+  offset: number;
+  total: number;
+  has_more: boolean;
+  side_total: number;
+  highlight_index: number | null;
+  highlight_side: BookSide | null;
+  summary: BookSummary | null;
+}
+
+/** One page (30 rows) of one side of the order book, filtered and sorted by the server. */
+async function fetchBookPage(
+  key: string,
+  side: BookSide,
+  filters: Record<string, string | undefined>,
+  offset: number
+): Promise<BookPage> {
+  const { data } = await api.get(`/orders/book-page/${encodeURIComponent(key)}`, {
+    params: { ...filters, side, offset, limit: ROW_PAGE },
+  });
+  return { ...data, items: ((data?.items || []) as unknown[]).map(toOrder) };
+}
+
 interface WatchLookup {
   id: string;
   wsCode: string;
@@ -178,14 +208,6 @@ async function loadWatch({
 }
 
 /** "03/26", "2025", "2025+" -> month / year for the Year filter. */
-function parseDate(raw: string): { month: number | null; year: number | null } {
-  const mmYy = raw.match(/^(\d{1,2})\/(\d{2})\+?$/);
-  const bare = raw.match(/^(\d{4})\+?$/);
-  if (mmYy) return { month: parseInt(mmYy[1], 10), year: 2000 + parseInt(mmYy[2], 10) };
-  if (bare) return { month: null, year: parseInt(bare[1], 10) };
-  return { month: null, year: null };
-}
-
 function FilterChip({
   active,
   label,
@@ -269,7 +291,8 @@ function OrderRow({
       ref={rowRef}
       className={cn(
         'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 rounded-lg border-l-4 px-3 py-3.5 transition-colors duration-1000 md:grid-cols-[1.3fr_1fr_1.2fr_1.2fr_64px] md:gap-x-4',
-        highlighted && !fading ? 'border-ws-blue bg-ws-blue-light' : 'border-transparent',
+        // "!": the table's divide-* colour would otherwise paint over the left bar.
+        highlighted && !fading ? '!border-l-ws-blue bg-ws-blue-light' : '!border-l-transparent',
         order.expired && 'opacity-55'
       )}
     >
@@ -388,7 +411,6 @@ export function WatchPage() {
   const [tab, setTab] = useState<'Buy' | 'Sell'>(sideParam === 'wtb' ? 'Buy' : 'Sell');
   const [tablePeriod, setTablePeriod] = useState<TablePeriod>(DEFAULT_TABLE_PERIOD);
   const [sortMode, setSortMode] = useState<SortMode>('cheapest');
-  const [rowLimit, setRowLimit] = useState(ROW_PAGE);
   const [selectedLocations, setSelectedLocations] = useState<string[]>([]);
   const [selectedMonths, setSelectedMonths] = useState<number[]>([]);
   const [selectedYears, setSelectedYears] = useState<number[]>([]);
@@ -397,10 +419,6 @@ export function WatchPage() {
   const [locSearch, setLocSearch] = useState('');
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [alertsStart, setAlertsStart] = useState<'list' | 'new'>('new');
-
-  useEffect(() => {
-    setRowLimit(ROW_PAGE);
-  }, [tab, tablePeriod, sortMode, currency, selectedLocations, selectedMonths, selectedYears]);
 
   // ---- data ----------------------------------------------------------------------------------
 
@@ -414,34 +432,72 @@ export function WatchPage() {
   const detailWsCode = watch?.ws_code || wsCodeParam || null;
 
   const bookKey = wsCodeParam || reference || id;
-  const bookQuery = useQuery({
-    queryKey: ['market', 'book', bookKey, tablePeriod],
+  const side: BookSide = tab === 'Buy' ? 'wtb' : 'wts';
+  const bookFilters = useMemo(
+    () => ({
+      range: tablePeriod,
+      sort: sortMode,
+      locations: selectedLocations.join(',') || undefined,
+      years: selectedYears.join(',') || undefined,
+      months: selectedMonths.join(',') || undefined,
+      highlight: highlightIds.join(',') || undefined,
+    }),
+    [tablePeriod, sortMode, selectedLocations, selectedYears, selectedMonths, highlightIds]
+  );
+  // One page of 30 rows per request, filtered and sorted on the server; more load on scroll.
+  const bookQuery = useInfiniteQuery({
+    queryKey: ['market', 'book-page', bookKey, side, bookFilters],
     enabled: !!bookKey,
-    queryFn: async () => {
-      const { data } = await api.get(`/orders/book/${encodeURIComponent(bookKey)}`, {
-        params: { limit: 5000, range: tablePeriod },
-      });
-      return {
-        buy: ((data?.buy_orders || []) as unknown[]).map(toOrder),
-        sell: ((data?.sell_orders || []) as unknown[]).map(toOrder),
-        wtsAll:
-          typeof data?.wts_count_all_time === 'number' ? (data.wts_count_all_time as number) : null,
-        wtbAll:
-          typeof data?.wtb_count_all_time === 'number' ? (data.wtb_count_all_time as number) : null,
-      };
-    },
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchBookPage(bookKey, side, bookFilters, pageParam),
+    getNextPageParam: (last) => (last.has_more ? last.offset + last.items.length : undefined),
   });
-  const buyOrders = useMemo(() => bookQuery.data?.buy ?? [], [bookQuery.data]);
-  const sellOrders = useMemo(() => bookQuery.data?.sell ?? [], [bookQuery.data]);
+  const bookPages = bookQuery.data?.pages;
+  const rows = useMemo(() => bookPages?.flatMap((p) => p.items) ?? [], [bookPages]);
+  const firstPage = bookPages?.[0];
+
+  // Counts and best prices come with every first page; keep the last ones while a tab or filter
+  // change loads, so the header does not flicker.
+  const [summary, setSummary] = useState<BookSummary | null>(null);
+  useEffect(() => {
+    if (firstPage?.summary) setSummary(firstPage.summary);
+  }, [firstPage]);
+
+  // The other tab's first page, so switching WTS / WTB shows rows at once.
+  useEffect(() => {
+    if (!bookKey || !firstPage) return;
+    const other: BookSide = side === 'wts' ? 'wtb' : 'wts';
+    void queryClient.prefetchInfiniteQuery({
+      queryKey: ['market', 'book-page', bookKey, other, bookFilters],
+      initialPageParam: 0,
+      queryFn: ({ pageParam }) => fetchBookPage(bookKey, other, bookFilters, pageParam as number),
+    });
+  }, [bookKey, side, bookFilters, firstPage, queryClient]);
 
   // Opened from Activity without a side: show the tab that holds the highlighted listing.
   const tabPicked = useRef(false);
   useEffect(() => {
-    if (tabPicked.current || sideParam || highlightIds.length === 0 || !bookQuery.data) return;
+    if (tabPicked.current || sideParam || highlightIds.length === 0 || !firstPage) return;
     tabPicked.current = true;
-    if (buyOrders.some((o) => highlightIds.includes(o.id))) setTab('Buy');
-    else if (sellOrders.some((o) => highlightIds.includes(o.id))) setTab('Sell');
-  }, [bookQuery.data, buyOrders, sellOrders, highlightIds, sideParam]);
+    if (firstPage.highlight_side === 'wtb') setTab('Buy');
+    else if (firstPage.highlight_side === 'wts') setTab('Sell');
+  }, [firstPage, highlightIds, sideParam]);
+
+  // Next page when the end of the table scrolls into view.
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = bookQuery;
+  useEffect(() => {
+    const el = loadMoreRef.current;
+    if (!el || !hasNextPage) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && !isFetchingNextPage) void fetchNextPage();
+      },
+      { rootMargin: '600px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage, rows.length]);
 
   const trendQuery = useQuery({
     queryKey: ['market', 'trend-chip', detailWsCode, toTrendPeriod(tablePeriod), currency],
@@ -519,6 +575,7 @@ export function WatchPage() {
         });
       }
       void queryClient.invalidateQueries({ queryKey: ['profile', 'watchlist'] });
+      void queryClient.invalidateQueries({ queryKey: ['home', 'watchlist'] });
     } catch {
       setStarOverride(was);
     } finally {
@@ -561,80 +618,13 @@ export function WatchPage() {
     [currency, rates]
   );
 
-  const matchesLocation = useCallback(
-    (code: string | undefined) => {
-      if (selectedLocations.length === 0) return true;
-      const c = code?.toUpperCase();
-      if (!c) return false;
-      return selectedLocations.some((loc) =>
-        loc === 'EU' ? EU_COUNTRY_CODES.includes(c) : c === loc
-      );
-    },
-    [selectedLocations]
-  );
-
-  const arranged = useMemo(() => {
-    const source = tab === 'Buy' ? buyOrders : sellOrders;
-    const filtered = source.filter((o) => {
-      if (!matchesLocation(o.country_code)) return false;
-      if (selectedYears.length > 0 || selectedMonths.length > 0) {
-        const { month, year } = parseDate(o.date || '');
-        if (selectedYears.length > 0 && (year == null || !selectedYears.includes(year)))
-          return false;
-        if (selectedMonths.length > 0 && (month == null || !selectedMonths.includes(month)))
-          return false;
-      }
-      return true;
-    });
-    const days = TABLE_PERIOD_DAYS[tablePeriod];
-    const now = Date.now();
-    const inPeriod =
-      days === null
-        ? filtered
-        : filtered.filter((o) => {
-            if (highlightIds.includes(o.id)) return true;
-            if (!o.created_at) return true;
-            const t = new Date(o.created_at).getTime();
-            return !Number.isFinite(t) || now - t <= days * 86400000;
-          });
-    const sorted = [...inPeriod];
-    sorted.sort((a, b) => {
-      // Expired offers always below the active ones.
-      if (!!a.expired !== !!b.expired) return Number(!!a.expired) - Number(!!b.expired);
-      if (sortMode === 'newest') {
-        const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
-        const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
-        return tb - ta;
-      }
-      const pa = convertedPrice(a);
-      const pb = convertedPrice(b);
-      if (pa === null && pb === null) return 0;
-      if (pa === null) return 1;
-      if (pb === null) return -1;
-      return pa - pb;
-    });
-    return { rows: sorted, rawCount: source.length };
-  }, [
-    tab,
-    buyOrders,
-    sellOrders,
-    matchesLocation,
-    selectedYears,
-    selectedMonths,
-    tablePeriod,
-    sortMode,
-    highlightIds,
-    convertedPrice,
-  ]);
-
-  const highlightIndex = arranged.rows.findIndex((o) => highlightIds.includes(o.id));
-  const visibleRows = arranged.rows.slice(0, Math.max(rowLimit, highlightIndex + ROW_PAGE));
+  const highlightIndex = rows.findIndex((o) => highlightIds.includes(o.id));
 
   // ---- highlight: scroll to the first marked row, fade on first interaction ---------------------
 
   const [highlightActive, setHighlightActive] = useState(highlightIds.length > 0);
   const [fading, setFading] = useState(false);
-  const firstHighlightId = highlightIndex >= 0 ? arranged.rows[highlightIndex].id : null;
+  const firstHighlightId = highlightIndex >= 0 ? rows[highlightIndex].id : null;
   const firstHighlightEl = useRef<HTMLDivElement | null>(null);
   const scrolled = useRef(false);
   const armed = useRef(false);
@@ -650,7 +640,7 @@ export function WatchPage() {
       }, 800);
     }, 80);
     return () => clearTimeout(t);
-  }, [highlightActive, firstHighlightId, bookQuery.data]);
+  }, [highlightActive, firstHighlightId, firstPage]);
 
   useEffect(() => {
     if (!highlightActive) return;
@@ -689,8 +679,8 @@ export function WatchPage() {
   const retailPct = retail && retail.status === 'ok' ? retail.avg_vs_retail_pct : null;
   const retailTrend = trendOf(retailPct, 0);
 
-  const wtsCount = bookQuery.data?.wtsAll ?? watch?.wtsCount ?? sellOrders.length;
-  const wtbCount = bookQuery.data?.wtbAll ?? watch?.wtbCount ?? buyOrders.length;
+  const wtsCount = summary?.wts_count_all_time ?? watch?.wtsCount ?? 0;
+  const wtbCount = summary?.wtb_count_all_time ?? watch?.wtbCount ?? 0;
 
   const retailLink = `/app/market/${encodeURIComponent(id)}/retail?${new URLSearchParams({
     ...(detailWsCode ? { ws_code: detailWsCode } : {}),
@@ -920,15 +910,15 @@ export function WatchPage() {
                   Try again
                 </button>
               </p>
-            ) : arranged.rows.length === 0 ? (
+            ) : rows.length === 0 ? (
               <p className="py-12 text-center text-[15px] text-ws-grey">
-                {arranged.rawCount > 0
+                {(firstPage?.side_total ?? 0) > 0
                   ? 'No listings match these filters'
                   : `No ${tab === 'Buy' ? 'WTB' : 'WTS'} listings for this watch yet`}
               </p>
             ) : (
               <div className="divide-y divide-ws-border/60">
-                {visibleRows.map((order, i) => {
+                {rows.map((order, i) => {
                   const isHighlight = highlightActive && highlightIds.includes(order.id);
                   return (
                     <OrderRow
@@ -949,14 +939,17 @@ export function WatchPage() {
                 })}
               </div>
             )}
-            {visibleRows.length < arranged.rows.length && (
-              <div className="mt-4 flex justify-center">
+            {hasNextPage && (
+              <div ref={loadMoreRef} className="mt-4 flex justify-center">
                 <button
                   type="button"
-                  onClick={() => setRowLimit((n) => n + ROW_PAGE)}
-                  className="h-11 rounded-xl border border-ws-border bg-white px-6 text-[15px] font-semibold text-ws-text hover:bg-ws-fill"
+                  disabled={isFetchingNextPage}
+                  onClick={() => void fetchNextPage()}
+                  className="h-11 rounded-xl border border-ws-border bg-white px-6 text-[15px] font-semibold text-ws-text hover:bg-ws-fill disabled:opacity-50"
                 >
-                  Show more ({arranged.rows.length - visibleRows.length})
+                  {isFetchingNextPage
+                    ? 'Loading…'
+                    : `Show more (${(firstPage?.total ?? rows.length) - rows.length})`}
                 </button>
               </div>
             )}

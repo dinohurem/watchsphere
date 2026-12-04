@@ -1,24 +1,30 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { Search, X } from 'lucide-react';
 
 import { Segmented, SelectChip, CURRENCY_OPTIONS, EmptyState, Skeleton } from '@/components/ws/ui';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { cn } from '@/lib/utils';
+import {
+  brandParams,
+  brandTabsQuery,
+  cardsQuery,
+  type Direction,
+  prefetchMarket,
+  type Signal,
+  signalParams,
+  SIGNAL_VALUES,
+  whenIdle,
+} from '@/lib/market/queries';
 import { type MarketCardData, toCards } from '@/lib/market/types';
 import { api } from '@/services/api';
 
 import { WatchCard } from './WatchCard';
 
-const PAGE_SIZE = 40;
 const ALL = '__all__';
 const RECENT_KEY = 'recent_searches';
 const MAX_RECENT = 10;
-
-type Signal =
-  'top_movers' | 'most_requested' | 'rising' | 'falling' | 'above_retail' | 'below_retail';
-type Direction = 'most' | 'least';
 
 const SIGNALS: Array<{ value: Signal; label: string; subtitle: string }> = [
   { value: 'top_movers', label: 'Top movers', subtitle: 'Hot this month' },
@@ -183,44 +189,34 @@ export function MarketPage() {
   }, [query]);
   const searching = debounced.length > 0;
 
-  const brandTabs = useQuery({
-    queryKey: ['market', 'brand-tabs'],
-    staleTime: 5 * 60_000,
-    queryFn: async () => {
-      const res = await api.get('/market/brand-tabs');
-      const list = Array.isArray(res.data) ? res.data : res.data?.items;
-      return Array.isArray(list) ? list.map(String) : [];
-    },
-  });
+  const queryClient = useQueryClient();
+  const brandTabs = useQuery(brandTabsQuery());
 
-  const params = useMemo(() => {
-    const p: Record<string, string | number> = { limit: PAGE_SIZE };
-    if (brand) {
-      p.brand = brand;
-      if (collection) p.collection = collection;
-      if (model) p.model = model;
-      if (reference) p.reference = reference;
-    } else {
-      p.signal = signal;
-      if (signal === 'above_retail' || signal === 'below_retail') p.direction = direction;
-    }
-    return p;
-  }, [brand, collection, model, reference, signal, direction]);
+  const params = useMemo(
+    () =>
+      brand ? brandParams(brand, collection, model, reference) : signalParams(signal, direction),
+    [brand, collection, model, reference, signal, direction]
+  );
 
-  const cards = useInfiniteQuery({
-    queryKey: ['market', 'cards', params],
-    initialPageParam: 0,
-    queryFn: async ({ pageParam }) => {
-      const res = await api.get('/market/cards', { params: { ...params, offset: pageParam } });
-      return { items: toCards(res.data), total: Number(res.data?.total ?? 0) };
-    },
-    getNextPageParam: (last, pages) => {
-      const loaded = pages.reduce((n, p) => n + p.items.length, 0);
-      return last.items.length > 0 && loaded < last.total ? loaded : undefined;
-    },
-    enabled: !searching,
-  });
+  const cards = useInfiniteQuery({ ...cardsQuery(params), enabled: !searching });
   const items: MarketCardData[] = cards.data?.pages.flatMap((p) => p.items) ?? [];
+
+  // Once the first grid is on screen, load the other "Show" options and the first brand tabs
+  // in idle time, so switching to them is instant.
+  const gridReady = !!cards.data;
+  const tabList = brandTabs.data;
+  useEffect(() => {
+    if (!gridReady) return;
+    return whenIdle(() => {
+      void prefetchMarket(queryClient, {
+        signals: SIGNAL_VALUES,
+        brands: (tabList ?? []).slice(0, 6),
+      });
+    });
+  }, [gridReady, tabList, queryClient]);
+  const prefetchBrand = (b: string | null) => {
+    if (b) void queryClient.prefetchInfiniteQuery(cardsQuery(brandParams(b)));
+  };
 
   const search = useQuery({
     queryKey: ['market', 'search', debounced],
@@ -383,6 +379,8 @@ export function MarketPage() {
                   key={b ?? ALL}
                   type="button"
                   onClick={() => selectBrand(b)}
+                  onMouseEnter={() => prefetchBrand(b)}
+                  onFocus={() => prefetchBrand(b)}
                   className={cn(
                     '-mb-px border-b-2 pb-3 text-[16px] transition',
                     active
