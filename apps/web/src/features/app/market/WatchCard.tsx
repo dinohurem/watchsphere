@@ -18,9 +18,14 @@ function ChangeBadge({ value }: { value: number | null }) {
 
 /** Market grid card (design page 3): image, change badge, brand / model / reference, counts. */
 export function WatchCard({ card }: { card: MarketCardData }) {
-  const uri = card.thumbnail || card.image;
+  // 400 px thumbnail in the grid; the full image only if the thumbnail cannot be loaded.
+  const [thumbFailed, setThumbFailed] = useState(false);
+  const uri = (!thumbFailed && card.thumbnail) || card.image;
   const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [uri]);
+  useEffect(() => {
+    setThumbFailed(false);
+    setFailed(false);
+  }, [card.thumbnail, card.image]);
 
   const to = watchPath({
     id: card.ws_code || card.id,
@@ -38,7 +43,9 @@ export function WatchCard({ card }: { card: MarketCardData }) {
             src={uri}
             alt={`${card.brand} ${card.model}`}
             loading="lazy"
-            onError={() => setFailed(true)}
+            onError={() =>
+              uri === card.thumbnail && card.image ? setThumbFailed(true) : setFailed(true)
+            }
             className="h-[92%] w-[82%] object-contain"
           />
         ) : (

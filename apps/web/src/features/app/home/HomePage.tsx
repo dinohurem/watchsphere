@@ -1,11 +1,13 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Search } from 'lucide-react';
 
 import { Skeleton } from '@/components/ws/ui';
 import { WatchCard } from '@/features/app/market/WatchCard';
+import { brandTabsQuery, prefetchMarket, whenIdle } from '@/lib/market/queries';
 import { toCards, watchlistToCards, type MarketCardData } from '@/lib/market/types';
+import { persistedInitial, writePersisted } from '@/lib/queryPersist';
 import { api } from '@/services/api';
 
 import { RecentlyViewed } from './RecentlyViewed';
@@ -14,19 +16,45 @@ import { WatchlistEmpty } from './WatchlistEmpty';
 
 const WATCHLIST_PREVIEW = 4;
 const GRID = 'grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4';
+const WATCHLIST_KEY = ['home', 'watchlist'] as const;
+const RECENT_KEY = ['home', 'recently-viewed'] as const;
 
 export function HomePage() {
   const navigate = useNavigate();
   const [query, setQuery] = useState('');
 
+  const queryClient = useQueryClient();
+  // The last lists show at once (stored copy), and refresh every time Home opens.
   const watchlist = useQuery<MarketCardData[]>({
-    queryKey: ['home', 'watchlist'],
-    queryFn: async () => watchlistToCards((await api.get('/profile/watchlist')).data),
+    queryKey: WATCHLIST_KEY,
+    staleTime: 0,
+    queryFn: async () => {
+      const cards = watchlistToCards((await api.get('/profile/watchlist')).data);
+      writePersisted(WATCHLIST_KEY, cards);
+      return cards;
+    },
+    ...persistedInitial<MarketCardData[]>(WATCHLIST_KEY),
   });
   const recent = useQuery<MarketCardData[]>({
-    queryKey: ['home', 'recently-viewed'],
-    queryFn: async () => toCards((await api.get('/profile/recently-viewed')).data).slice(0, 5),
+    queryKey: RECENT_KEY,
+    staleTime: 0,
+    queryFn: async () => {
+      const cards = toCards((await api.get('/profile/recently-viewed')).data).slice(0, 5);
+      writePersisted(RECENT_KEY, cards);
+      return cards;
+    },
+    ...persistedInitial<MarketCardData[]>(RECENT_KEY),
   });
+
+  // Market is the next tab most people open: load its tab row and default grid while idle.
+  useEffect(
+    () =>
+      whenIdle(() => {
+        void queryClient.prefetchQuery(brandTabsQuery());
+        void prefetchMarket(queryClient, { signals: ['top_movers'] });
+      }, 4000),
+    [queryClient]
+  );
 
   const watchItems = watchlist.data ?? [];
   const recentItems = recent.data ?? [];

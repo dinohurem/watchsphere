@@ -8,6 +8,7 @@ import { AdminRoute } from './features/auth/components/AdminRoute'
 import { PageLoader } from './components/ui/PageLoader'
 import { useAuthStore } from '@watchsphere/shared/stores'
 import { api } from './services/api'
+import { whenIdle } from './lib/market/queries'
 import { V2Provider } from './contexts/V2Context'
 
 // --- Lazy-loaded page components ---
@@ -22,9 +23,12 @@ const ResetPasswordPage = lazy(() => import('./features/auth/pages/ResetPassword
 
 // Signed-in app (redesign: same sections as the mobile app)
 const WelcomePage = lazy(() => import('./features/landing/pages/WelcomePage').then(m => ({ default: m.WelcomePage })))
-const HomePage = lazy(() => import('./features/app/home/HomePage').then(m => ({ default: m.HomePage })))
-const MarketPage = lazy(() => import('./features/app/market/MarketPage').then(m => ({ default: m.MarketPage })))
-const WatchPage = lazy(() => import('./features/app/market/WatchPage').then(m => ({ default: m.WatchPage })))
+const loadHome = () => import('./features/app/home/HomePage')
+const loadMarket = () => import('./features/app/market/MarketPage')
+const loadWatch = () => import('./features/app/market/WatchPage')
+const HomePage = lazy(() => loadHome().then(m => ({ default: m.HomePage })))
+const MarketPage = lazy(() => loadMarket().then(m => ({ default: m.MarketPage })))
+const WatchPage = lazy(() => loadWatch().then(m => ({ default: m.WatchPage })))
 const RetailPricesPage = lazy(() => import('./features/app/market/RetailPricesPage').then(m => ({ default: m.RetailPricesPage })))
 const ActivityPage = lazy(() => import('./features/app/activity/ActivityPage').then(m => ({ default: m.ActivityPage })))
 const AlertsPage = lazy(() => import('./features/app/activity/AlertsPage').then(m => ({ default: m.AlertsPage })))
@@ -127,6 +131,17 @@ function App() {
 
     restoreSession()
   }, [hasHydrated, isAuthenticated, login])
+
+  // The main app screens' code is downloaded in idle time, so switching to them never waits
+  // for a chunk.
+  useEffect(() => {
+    if (!isAuthenticated) return
+    return whenIdle(() => {
+      void loadHome()
+      void loadMarket()
+      void loadWatch()
+    }, 3000)
+  }, [isAuthenticated])
 
   // Show loading while hydrating or restoring session
   if (!hasHydrated || isRestoringSession) {

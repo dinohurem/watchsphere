@@ -1,4 +1,4 @@
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Modal, TextInput, KeyboardAvoidingView, Platform, GestureResponderEvent, Linking, Alert, Dimensions, Animated, Easing, InteractionManager } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Modal, TextInput, KeyboardAvoidingView, Platform, GestureResponderEvent, Linking, Alert, Dimensions, Animated, Easing, InteractionManager, ActivityIndicator } from 'react-native';
 import { SheetModal } from '@/components/SheetModal';
 import { AppImage as Image } from '@/components/AppImage';
 import { LoadingAnimation } from '@/components/LoadingAnimation';
@@ -508,6 +508,59 @@ interface OrderBookItem {
   expired?: boolean;
 }
 
+type BookSide = 'wts' | 'wtb';
+
+/** Paging state of one side of the order book (GET /orders/book-page). */
+interface BookPageMeta {
+  /** Rows after every filter: the length of the whole list. */
+  total: number;
+  hasMore: boolean;
+  /** Rows on this side before the location / year / period filters. */
+  sideTotal: number;
+}
+
+const EMPTY_BOOK_META: BookPageMeta = { total: 0, hasMore: false, sideTotal: 0 };
+
+/** MM/YY for display; bare years and ranges stay as they are. */
+function formatBookDate(dateStr: string | undefined): string {
+  if (!dateStr) return '-';
+  // Bare 4-digit year (e.g., "2022") – show as-is (no month fabrication)
+  if (/^\d{4}\+?$/.test(dateStr)) return dateStr;
+  // Year range ("2019-2021"): new Date() read it as a date and showed "05/87"
+  if (/^\d{4}\s*[-–/]\s*\d{4}\+?$/.test(dateStr)) return dateStr.replace('-', '–');
+  // MM.DD.YY format from backend
+  const parts = dateStr.split('.');
+  if (parts.length === 3) return `${parts[0]}/${parts[2]}`;
+  const date = new Date(dateStr);
+  if (isNaN(date.getTime())) return dateStr;
+  const month = (date.getMonth() + 1).toString().padStart(2, '0');
+  const year = date.getFullYear().toString().slice(-2);
+  return `${month}/${year}`;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function toOrderBookItem(order: any): OrderBookItem {
+  return {
+    id: order.id,
+    country_code: order.country_code || 'us',
+    country_name: order.country_name,
+    date: formatBookDate(order.date),
+    condition: order.condition || '',
+    price: order.price ?? null,
+    currency: order.price != null ? order.currency || 'EUR' : undefined,
+    firm_order: !!order.firm_order,
+    has_box: order.has_box,
+    has_papers: order.has_papers,
+    user_id: order.user_id,
+    user_name: order.user_name,
+    whatsapp_phone: order.whatsapp_phone,
+    remarks: order.remarks,
+    created_at: order.created_at,
+    usd_price: order.usd_price ?? null,
+    expired: !!order.expired,
+  };
+}
+
 export default function WatchDetailsScreen() {
   const {
     id: rawId,
@@ -540,6 +593,16 @@ export default function WatchDetailsScreen() {
   const [loading, setLoading] = useState(true);
   const [buyOrders, setBuyOrders] = useState<OrderBookItem[]>([]);
   const [sellOrders, setSellOrders] = useState<OrderBookItem[]>([]);
+  // The order book loads in pages of 30 rows per side, filtered and sorted by the server.
+  const [bookMeta, setBookMeta] = useState<Record<BookSide, BookPageMeta>>({
+    wts: EMPTY_BOOK_META,
+    wtb: EMPTY_BOOK_META,
+  });
+  const [bookCountries, setBookCountries] = useState<{ code: string; name: string }[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadingMoreRef = useRef(false);
+  // Bumped by every reload: a page that arrives for older filters is dropped.
+  const bookGeneration = useRef(0);
   const [selectedPeriod, setSelectedPeriod] = useState('1m');
   const [selectedTab, setSelectedTab] = useState<'Buy' | 'Sell'>(sideParam === 'wtb' ? 'Buy' : 'Sell');
 
@@ -583,17 +646,13 @@ export default function WatchDetailsScreen() {
   const { currency, setCurrency, rates } = useCurrency();
   const [tablePeriod, setTablePeriod] = useState<TablePeriod>(DEFAULT_TABLE_PERIOD);
   const [sortMode, setSortMode] = useState<SortMode>('cheapest');
-  // The table renders in pages: a watch can have hundreds of listings, and mounting (and on Back,
-  // unmounting) them all at once is what made opening and leaving this screen slow.
-  const [rowLimit, setRowLimit] = useState(ROW_PAGE);
-  const totalRows = useRef(0);
-  useEffect(() => {
-    setRowLimit(ROW_PAGE);
-  }, [selectedTab, tablePeriod, sortMode, currency]);
+  // Rows come in pages of 30 (GET /orders/book-page); the next page loads near the end of the
+  // table, so opening a watch never downloads or mounts its whole order book.
+  const loadMoreRef = useRef<() => void>(() => {});
   const onTableScroll = useCallback((e: { nativeEvent: { layoutMeasurement: { height: number }; contentOffset: { y: number }; contentSize: { height: number } } }) => {
     const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
     if (layoutMeasurement.height + contentOffset.y >= contentSize.height - hp(900)) {
-      setRowLimit((n) => (n < totalRows.current ? n + ROW_PAGE : n));
+      loadMoreRef.current();
     }
   }, []);
   const sortMenu = useChipMenu();
@@ -724,96 +783,17 @@ export default function WatchDetailsScreen() {
     { code: 'UY', name: 'Uruguay' }, { code: 'UZ', name: 'Uzbekistan' }, { code: 'VN', name: 'Vietnam' },
   ], []);
 
-  const matchesLocationFilter = (countryCode: string | undefined) => {
-    if (selectedLocations.length === 0) return true;
-    const code = countryCode?.toUpperCase();
-    if (!code) return false;
-    return selectedLocations.some(loc => {
-      if (loc === 'EU') return EU_COUNTRY_CODES.includes(code);
-      return code === loc;
-    });
-  };
-
-  const v2OffFilteredBuyOrders = useMemo(() => {
-    if (v2Enabled) return filteredBuyOrders;
-    return filteredBuyOrders.filter(order => {
-      if (!matchesLocationFilter(order.country_code)) return false;
-      if (selectedYears.length > 0 || selectedMonths.length > 0) {
-        // Order.date can be MM/YY (e.g. "03/26"), bare year ("2025", "2025+"),
-        // or "-" for missing. Extract month (optional) and year.
-        const raw = order.date || '';
-        let orderMonth: number | null = null;
-        let orderYear: number | null = null;
-        const mmYy = raw.match(/^(\d{1,2})\/(\d{2})\+?$/);
-        const bareYear = raw.match(/^(\d{4})\+?$/);
-        if (mmYy) {
-          orderMonth = parseInt(mmYy[1], 10);
-          orderYear = 2000 + parseInt(mmYy[2], 10);
-        } else if (bareYear) {
-          orderYear = parseInt(bareYear[1], 10);
-        }
-        // Year constraint: require the order to have a year AND match selection.
-        if (selectedYears.length > 0) {
-          if (orderYear == null || !selectedYears.includes(orderYear)) return false;
-        }
-        // Month constraint: only filters rows that have a month. Bare-year rows
-        // bypass this (no month to compare) so they still appear under a year
-        // filter without a month selection.
-        if (selectedMonths.length > 0) {
-          if (orderMonth == null || !selectedMonths.includes(orderMonth)) return false;
-        }
-      }
-      return true;
-    });
-  }, [filteredBuyOrders, v2Enabled, selectedLocations, selectedYears, selectedMonths]);
-
-  const v2OffFilteredSellOrders = useMemo(() => {
-    if (v2Enabled) return filteredSellOrders;
-    return filteredSellOrders.filter(order => {
-      if (!matchesLocationFilter(order.country_code)) return false;
-      if (selectedYears.length > 0 || selectedMonths.length > 0) {
-        // Order.date can be MM/YY (e.g. "03/26"), bare year ("2025", "2025+"),
-        // or "-" for missing. Extract month (optional) and year.
-        const raw = order.date || '';
-        let orderMonth: number | null = null;
-        let orderYear: number | null = null;
-        const mmYy = raw.match(/^(\d{1,2})\/(\d{2})\+?$/);
-        const bareYear = raw.match(/^(\d{4})\+?$/);
-        if (mmYy) {
-          orderMonth = parseInt(mmYy[1], 10);
-          orderYear = 2000 + parseInt(mmYy[2], 10);
-        } else if (bareYear) {
-          orderYear = parseInt(bareYear[1], 10);
-        }
-        // Year constraint: require the order to have a year AND match selection.
-        if (selectedYears.length > 0) {
-          if (orderYear == null || !selectedYears.includes(orderYear)) return false;
-        }
-        // Month constraint: only filters rows that have a month. Bare-year rows
-        // bypass this (no month to compare) so they still appear under a year
-        // filter without a month selection.
-        if (selectedMonths.length > 0) {
-          if (orderMonth == null || !selectedMonths.includes(orderMonth)) return false;
-        }
-      }
-      return true;
-    });
-  }, [filteredSellOrders, v2Enabled, selectedLocations, selectedYears, selectedMonths]);  // Derive "other" locations from order data (not in main list)
+  // Location, year and month filters, the period and the sort are applied by the server.
+  const v2OffFilteredBuyOrders = filteredBuyOrders;
+  const v2OffFilteredSellOrders = filteredSellOrders;
   const MAIN_LOCATION_CODES = ['AE', 'US', 'HK', 'GB', 'CH', 'CN'];
-  const otherLocations = useMemo(() => {
-    const allOrders = [...buyOrders, ...sellOrders];
-    const locationMap = new Map<string, string>();
-    allOrders.forEach(o => {
-      const code = o.country_code?.toUpperCase();
-      if (code && !locationMap.has(code) && !MAIN_LOCATION_CODES.includes(code) && !EU_COUNTRY_CODES.includes(code)) {
-        locationMap.set(code, o.country_name || code);
-      }
-    });
-    const result: { code: string; name: string }[] = [];
-    locationMap.forEach((name, code) => result.push({ code, name }));
-    result.sort((a, b) => a.name.localeCompare(b.name));
-    return result;
-  }, [buyOrders, sellOrders]);
+  const otherLocations = useMemo(
+    () =>
+      bookCountries.filter(
+        (c) => !MAIN_LOCATION_CODES.includes(c.code) && !EU_COUNTRY_CODES.includes(c.code)
+      ),
+    [bookCountries]
+  );
 
   const handleWhatsAppChat = useCallback((order: OrderBookItem) => {
     if (!order.whatsapp_phone) return;
@@ -875,15 +855,15 @@ export default function WatchDetailsScreen() {
     }
   };
 
-  // The table period decides which expired offers the order book returns.
-  const periodLoaded = useRef(false);
+  // Period, sort and the Location / Year filters are applied by the server: reload page one.
+  const filtersLoaded = useRef(false);
   useEffect(() => {
-    if (!periodLoaded.current) {
-      periodLoaded.current = true;
+    if (!filtersLoaded.current) {
+      filtersLoaded.current = true;
       return;
     }
     loadOrderBook();
-  }, [tablePeriod]);
+  }, [tablePeriod, sortMode, selectedLocations, selectedYears, selectedMonths]);
 
   // Initial load. The price history only feeds the v2 market chart, so it is not fetched (365
   // days of points) when that section is hidden.
@@ -1001,47 +981,6 @@ export default function WatchDetailsScreen() {
       return null;
     },
     [currency, rates]
-  );
-
-  /** Period filter (listing age) + sort for the listing table (spec 1.1, items 1 and 2). */
-  const arrangeOrders = useCallback(
-    (orders: OrderBookItem[]): OrderBookItem[] => {
-      const days = TABLE_PERIOD_DAYS[tablePeriod];
-      const now = Date.now();
-      const inPeriod =
-        days === null
-          ? orders
-          : orders.filter((order) => {
-              // Highlighted listings (push / Activity) always stay visible.
-              if (highlightIds.includes(order.id)) return true;
-              if (!order.created_at) return true;
-              const t = new Date(order.created_at).getTime();
-              return !Number.isFinite(t) || now - t <= days * 86400000;
-            });
-      const sorted = [...inPeriod];
-      // Expired offers always below the active ones (Kenan, 26 Nov), each part sorted as chosen.
-      const byStatus = (a: OrderBookItem, b: OrderBookItem) => Number(!!a.expired) - Number(!!b.expired);
-      if (sortMode === 'newest') {
-        sorted.sort((a, b) => {
-          if (a.expired !== b.expired) return byStatus(a, b);
-          const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
-          const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
-          return tb - ta;
-        });
-      } else {
-        sorted.sort((a, b) => {
-          if (a.expired !== b.expired) return byStatus(a, b);
-          const pa = convertedPrice(a);
-          const pb = convertedPrice(b);
-          if (pa === null && pb === null) return 0;
-          if (pa === null) return 1;
-          if (pb === null) return -1;
-          return pa - pb;
-        });
-      }
-      return sorted;
-    },
-    [tablePeriod, sortMode, convertedPrice, highlightIds]
   );
 
   // N2 / M4: scroll to the first highlighted listing once the table has rendered.
@@ -1246,129 +1185,113 @@ export default function WatchDetailsScreen() {
     }
   };
 
+  const bookParams = (side: BookSide, offset: number) => ({
+    side,
+    offset,
+    limit: ROW_PAGE,
+    range: tablePeriod,
+    sort: sortMode,
+    locations: selectedLocations.join(',') || undefined,
+    years: selectedYears.join(',') || undefined,
+    months: selectedMonths.join(',') || undefined,
+    highlight: highlightIds.join(',') || undefined,
+  });
+  const bookPath = () => `/orders/book-page/${encodeURIComponent(wsCodeParam || reference || id || '')}`;
+
+  /** First page of both sides (30 rows each) and the numbers around the table. */
   const loadOrderBook = async () => {
-    if (isGuideActive) { setBuyOrders(GUIDE_MOCK_BUY_ORDERS); setSellOrders(GUIDE_MOCK_SELL_ORDERS); setOrdersLoading(false); return; }
-    try {
-      const watchReference = wsCodeParam || reference || id;
-      // Encode the reference to handle special characters in URLs (e.g., 5711/1A-010)
-      const encodedReference = encodeURIComponent(watchReference || '');
-      const response = await api.get(`/orders/book/${encodedReference}`, {
-        // range: also the expired offers posted inside the table period (marked).
-        params: { limit: 5000, range: tablePeriod }
+    const generation = ++bookGeneration.current;
+    if (isGuideActive) {
+      setBuyOrders(GUIDE_MOCK_BUY_ORDERS);
+      setSellOrders(GUIDE_MOCK_SELL_ORDERS);
+      setBookMeta({
+        wts: { total: GUIDE_MOCK_SELL_ORDERS.length, hasMore: false, sideTotal: GUIDE_MOCK_SELL_ORDERS.length },
+        wtb: { total: GUIDE_MOCK_BUY_ORDERS.length, hasMore: false, sideTotal: GUIDE_MOCK_BUY_ORDERS.length },
       });
-      if (!alive.current) return;
-      if (response.data) {
-        const { buy_orders, sell_orders } = response.data;
+      setOrdersLoading(false);
+      return;
+    }
+    try {
+      const [sellRes, buyRes] = await Promise.all([
+        api.get(bookPath(), { params: bookParams('wts', 0) }),
+        api.get(bookPath(), { params: bookParams('wtb', 0) }),
+      ]);
+      if (!alive.current || generation !== bookGeneration.current) return;
+      const sell = sellRes.data;
+      const buy = buyRes.data;
+      const formattedSellOrders: OrderBookItem[] = (sell?.items || []).map(toOrderBookItem);
+      const formattedBuyOrders: OrderBookItem[] = (buy?.items || []).map(toOrderBookItem);
+      setSellOrders(formattedSellOrders);
+      setBuyOrders(formattedBuyOrders);
+      setBookMeta({
+        wts: { total: sell?.total ?? 0, hasMore: !!sell?.has_more, sideTotal: sell?.side_total ?? 0 },
+        wtb: { total: buy?.total ?? 0, hasMore: !!buy?.has_more, sideTotal: buy?.side_total ?? 0 },
+      });
 
-        // Helper to format date safely - show MM/YY format (e.g., "02/26")
-        const formatOrderDate = (dateStr: string | undefined) => {
-          if (!dateStr) return '-';
-          // Bare 4-digit year (e.g., "2022") — show as-is (no month fabrication)
-          if (/^\d{4}\+?$/.test(dateStr)) return dateStr;
-          // Year range ("2019-2021"): new Date() read it as a date and showed "05/87"
-          if (/^\d{4}\s*[-–/]\s*\d{4}\+?$/.test(dateStr)) return dateStr.replace('-', '–');
-          // MM.DD.YY format from backend
-          const parts = dateStr.split('.');
-          if (parts.length === 3) {
-            return `${parts[0]}/${parts[2]}`;
-          }
-          const date = new Date(dateStr);
-          if (isNaN(date.getTime())) return dateStr;
-          const month = (date.getMonth() + 1).toString().padStart(2, '0');
-          const year = date.getFullYear().toString().slice(-2);
-          return `${month}/${year}`;
-        };
-
-        // Transform buy orders
-        const formattedBuyOrders: OrderBookItem[] = (buy_orders || []).map((order: any) => ({
-          id: order.id,
-          country_code: order.country_code || 'us',
-          country_name: order.country_name,
-          date: formatOrderDate(order.date),
-          condition: order.condition || '',
-          price: order.price ?? null,
-          currency: order.price != null ? order.currency || 'EUR' : undefined,
-          firm_order: !!order.firm_order,
-          has_box: order.has_box,
-          has_papers: order.has_papers,
-          user_id: order.user_id,
-          user_name: order.user_name,
-          whatsapp_phone: order.whatsapp_phone,
-          remarks: order.remarks,
-          created_at: order.created_at,
-          usd_price: order.usd_price ?? null,
-          expired: !!order.expired,
+      const summary = sell?.summary || buy?.summary;
+      if (summary) {
+        setAllTimeCounts({ wts: summary.wts_count_all_time ?? 0, wtb: summary.wtb_count_all_time ?? 0 });
+        setBookCountries(Array.isArray(summary.countries) ? summary.countries : []);
+        // Best bid / ask (active offers only), in the offer's own currency as before.
+        const bestAsk = summary.lowest_ask ?? 0;
+        const bestBid = summary.highest_bid ?? 0;
+        setWatch(prev => ({
+          ...prev,
+          bestAsk,
+          bestBid,
+          currency: summary.lowest_ask_currency || prev.currency,
+          marketPriceMin: bestAsk || prev.marketPriceMin,
+          spread: bestAsk && bestBid ? bestAsk - bestBid : 0,
         }));
-
-        // Transform sell orders
-        const formattedSellOrders: OrderBookItem[] = (sell_orders || []).map((order: any) => ({
-          id: order.id,
-          country_code: order.country_code || 'us',
-          country_name: order.country_name,
-          date: formatOrderDate(order.date),
-          condition: order.condition || '',
-          price: order.price ?? null,
-          currency: order.price != null ? order.currency || 'EUR' : undefined,
-          firm_order: !!order.firm_order,
-          has_box: order.has_box,
-          has_papers: order.has_papers,
-          user_id: order.user_id,
-          user_name: order.user_name,
-          whatsapp_phone: order.whatsapp_phone,
-          remarks: order.remarks,
-          created_at: order.created_at,
-          usd_price: order.usd_price ?? null,
-          expired: !!order.expired,
-        }));
-
-        setBuyOrders(formattedBuyOrders);
-        setSellOrders(formattedSellOrders);
-        if (
-          typeof response.data.wts_count_all_time === 'number' ||
-          typeof response.data.wtb_count_all_time === 'number'
-        ) {
-          setAllTimeCounts({
-            wts: response.data.wts_count_all_time ?? formattedSellOrders.length,
-            wtb: response.data.wtb_count_all_time ?? formattedBuyOrders.length,
-          });
-        }
-        // Opened from a push / Activity without a side: open the tab that holds the listing.
-        if (highlightIds.length > 0 && !sideParam && !highlightScrolled.current) {
-          if (formattedBuyOrders.some((o) => highlightIds.includes(o.id))) setSelectedTab('Buy');
-          else if (formattedSellOrders.some((o) => highlightIds.includes(o.id))) setSelectedTab('Sell');
-        }
-
-        // Calculate best bid/ask from orders
-        if (formattedBuyOrders.length > 0) {
-          const highestBid = Math.max(...formattedBuyOrders.map(o => o.price ?? 0));
-          setWatch(prev => ({
-            ...prev,
-            bestBid: highestBid,
-            spread: prev.bestAsk ? prev.bestAsk - highestBid : 0,
-          }));
-        }
-        if (formattedSellOrders.length > 0) {
-          // Find the lowest-priced sell order to get its currency
-          const lowestSellOrder = formattedSellOrders.reduce((min, o) => (o.price ?? Infinity) < (min.price ?? Infinity) ? o : min, formattedSellOrders[0]);
-          const lowestSellPrice = lowestSellOrder.price ?? 0;
-          setWatch(prev => ({
-            ...prev,
-            bestAsk: lowestSellPrice,
-            currency: lowestSellOrder.currency || prev.currency,
-            marketPriceMin: lowestSellPrice,
-            spread: prev.bestBid ? lowestSellPrice - prev.bestBid : 0,
-          }));
-        }
+      }
+      // Opened from a push / Activity without a side: open the tab that holds the listing.
+      if (highlightIds.length > 0 && !sideParam && !highlightScrolled.current) {
+        const holder = sell?.highlight_side || buy?.highlight_side;
+        if (holder === 'wtb') setSelectedTab('Buy');
+        else if (holder === 'wts') setSelectedTab('Sell');
       }
     } catch (error) {
+      if (generation !== bookGeneration.current) return;
       // Order book fetch failed - set empty arrays (no fallback to mock data)
       console.error('Failed to load order book:', error);
       setBuyOrders([]);
       setSellOrders([]);
+      setBookMeta({ wts: EMPTY_BOOK_META, wtb: EMPTY_BOOK_META });
     } finally {
-      setOrdersLoading(false);
+      if (generation === bookGeneration.current) setOrdersLoading(false);
     }
   };
+
+  /** Next 30 rows of the open tab. */
+  const loadMoreOrders = async () => {
+    const side: BookSide = selectedTab === 'Buy' ? 'wtb' : 'wts';
+    const loaded = side === 'wtb' ? buyOrders.length : sellOrders.length;
+    if (v2Enabled || isGuideActive || ordersLoading || loadingMoreRef.current || !bookMeta[side].hasMore) return;
+    const generation = bookGeneration.current;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      const { data } = await api.get(bookPath(), { params: bookParams(side, loaded) });
+      if (!alive.current || generation !== bookGeneration.current) return;
+      const next: OrderBookItem[] = (data?.items || []).map(toOrderBookItem);
+      const append = (prev: OrderBookItem[]) => {
+        const seen = new Set(prev.map((o) => o.id));
+        return [...prev, ...next.filter((o) => !seen.has(o.id))];
+      };
+      if (side === 'wtb') setBuyOrders(append);
+      else setSellOrders(append);
+      setBookMeta((prev) => ({
+        ...prev,
+        [side]: { ...prev[side], total: data?.total ?? prev[side].total, hasMore: !!data?.has_more },
+      }));
+    } catch (error) {
+      console.error('Failed to load more listings:', error);
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  };
+  loadMoreRef.current = loadMoreOrders;
 
   // Currency-aware formatting helpers
   const currencyPrefix = watch.currency !== 'EUR' ? `${watch.currency} ` : '€';
@@ -1890,14 +1813,13 @@ export default function WatchDetailsScreen() {
           {/* Order Book Table */}
           {(() => {
             const rawOrders = selectedTab === 'Buy' ? v2OffFilteredBuyOrders : v2OffFilteredSellOrders;
-            const currentOrders = v2Enabled ? rawOrders : arrangeOrders(rawOrders);
+            // Already filtered, sorted and paged by the server.
+            const currentOrders = rawOrders;
+            const sideMeta = bookMeta[selectedTab === 'Buy' ? 'wtb' : 'wts'];
             const hasRemarks = !v2Enabled;
             const highlightIndex = currentOrders.findIndex((o) => highlightIds.includes(o.id));
             const firstHighlight = highlightIndex >= 0 ? currentOrders[highlightIndex].id : undefined;
-            totalRows.current = currentOrders.length;
-            const shownRows = v2Enabled
-              ? currentOrders.slice(0, 5)
-              : currentOrders.slice(0, Math.max(rowLimit, highlightIndex + ROW_PAGE));
+            const shownRows = v2Enabled ? currentOrders.slice(0, 5) : currentOrders;
             return (<View
               style={styles.orderBookTable}
               onLayout={(e) => {
@@ -1924,7 +1846,7 @@ export default function WatchDetailsScreen() {
             {currentOrders.length === 0 ? (
               <View style={styles.orderBookEmptyState}>
                 <Text style={styles.orderBookEmptyText}>
-                  {rawOrders.length > 0
+                  {sideMeta.sideTotal > 0
                     ? 'No listings in this period'
                     : `No ${selectedTab === 'Buy' ? 'WTB' : 'WTS'} listings for this watch yet`}
                 </Text>
@@ -2071,6 +1993,19 @@ export default function WatchDetailsScreen() {
               ))
             )}
             </SkeletonCrossFade>
+            {!v2Enabled && !ordersLoading && sideMeta.hasMore ? (
+              <View style={styles.loadMoreRow}>
+                {loadingMore ? (
+                  <ActivityIndicator color="#999999" />
+                ) : (
+                  <TouchableOpacity onPress={loadMoreOrders} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                    <Text style={styles.loadMoreText}>
+                      Show more ({Math.max(sideMeta.total - currentOrders.length, 0)})
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            ) : null}
           </View>); })()}
 
           {/* See Order Book Button */}
@@ -2649,6 +2584,8 @@ export default function WatchDetailsScreen() {
 }
 
 const styles = StyleSheet.create({
+  loadMoreRow: { alignItems: 'center', justifyContent: 'center', paddingVertical: hp(14) },
+  loadMoreText: { fontSize: fp(14), color: '#3478F6', fontWeight: '600' },
   insightRow: {
     flexDirection: 'row',
     alignItems: 'center',

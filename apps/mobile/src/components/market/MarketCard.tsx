@@ -40,10 +40,15 @@ export function MarketCard({
 }) {
   const { fonts } = useTheme();
   // Lists show the 400px thumbnail; the full-size image is only loaded on the detail screen.
-  const uri = card.thumbnail || card.image;
+  // A thumbnail that cannot be loaded falls back to the full image.
+  const [thumbFailed, setThumbFailed] = useState(false);
+  const uri = (!thumbFailed && card.thumbnail) || card.image;
   // A URL that fails to load (deleted file, bad link) shows the same grey logo as no image.
   const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [uri]);
+  useEffect(() => {
+    setThumbFailed(false);
+    setFailed(false);
+  }, [card.thumbnail, card.image]);
   return (
     <TouchableOpacity
       style={[styles.card, { width }]}
@@ -57,7 +62,7 @@ export function MarketCard({
             style={styles.image}
             resizeMode="contain"
             recyclingKey={card.id}
-            onError={() => setFailed(true)}
+            onError={() => (uri === card.thumbnail && card.image ? setThumbFailed(true) : setFailed(true))}
           />
         ) : (
           <LogoIcon size={sp(56)} color="rgba(33, 33, 33, 0.15)" />
