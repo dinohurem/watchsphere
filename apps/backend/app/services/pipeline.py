@@ -1093,11 +1093,23 @@ async def _heartbeat(upload_id: str) -> None:
             logger.warning("pipeline: heartbeat for %s failed: %s", upload_id, str(exc)[:200])
 
 
+def runs_pipeline() -> bool:
+    """False in the API-only process: there uploads are only queued, the worker service drains them."""
+    from app.core.config import settings
+
+    return (settings.PROCESS_ROLE or "all").strip().lower() != "api"
+
+
+QUEUE_POLL_SECONDS = 5
+
+
 def kick_processing() -> None:
     """Start the background worker unless it is already running. It works through
     every ``received`` upload: live exports oldest first, then backfills, up to
-    ``PIPELINE_WORKERS`` groups at a time."""
+    ``PIPELINE_WORKERS`` groups at a time. A no-op in the API-only process."""
     global _drain_task
+    if not runs_pipeline():
+        return
     if _drain_task is None or _drain_task.done():
         _drain_task = asyncio.create_task(_drain_received())
 
@@ -1960,6 +1972,26 @@ async def storage_cleanup() -> dict:
             logger.warning("pipeline: Firebase cleanup failed: %s", exc)
     logger.info("pipeline: storage cleanup %s", out)
     return out
+
+
+async def queue_poll_loop() -> None:
+    """Worker: pick up uploads the API process queued (it no longer starts processing itself)."""
+    from app.models.pipeline import PipelineUpload, UploadStatus
+
+    coll = PipelineUpload.get_motor_collection()
+    while True:
+        await asyncio.sleep(QUEUE_POLL_SECONDS)
+        try:
+            if (_drain_task is None or _drain_task.done()) and _retry_task_idle() and await coll.find_one(
+                    {"status": UploadStatus.RECEIVED.value, "attempts": {"$lt": MAX_ATTEMPTS}}, {"_id": 1}):
+                kick_processing()
+        except Exception as exc:
+            logger.warning("pipeline: queue poll failed: %s", exc)
+
+
+def _retry_task_idle() -> bool:
+    """No paused-retry is waiting (processing paused for a reason; do not override it)."""
+    return _retry_task is None or _retry_task.done()
 
 
 async def storage_loop() -> None:

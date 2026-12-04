@@ -113,6 +113,12 @@ class Settings(BaseSettings):
     # one core; with this set, that many cores run matching while the API stays responsive.
     # 0 = run it in a thread of the web process, as before.
     PIPELINE_PARSE_PROCESSES: int = 0
+    # What this process runs (Dec 2026: the pipeline shared one event loop with the API and held
+    # requests for 5-30 s):
+    #   all    - API and every background job (one service, as before)
+    #   api    - requests only; uploads are queued in MongoDB for the worker
+    #   worker - pipeline and background jobs (expiry, audits, thumbnails, storage); polls the queue
+    PROCESS_ROLE: str = "all"
     # Daily audit of the imported offers against their dealer lines (app/services/parser_audit.py)
     PARSER_AUDIT_ENABLED: bool = True
     PARSER_AUDIT_HOUR_UTC: int = 6

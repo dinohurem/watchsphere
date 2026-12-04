@@ -10,6 +10,7 @@ medians / % changes). Until that module is importable the counts fall back to a 
 active orders and the percentages stay ``None``.
 """
 
+from pymongo.errors import OperationFailure
 import asyncio
 import logging
 import time
@@ -25,7 +26,8 @@ logger = logging.getLogger(__name__)
 # Live WTS/WTB counts per ws_code, kept briefly: counting every active and expired order of the
 # 24 hottest watches took 3-4.5 s per Market page (Dec 2026, ~230k orders). A card may lag the
 # watch page by the offers of the last COUNT_TTL_SECONDS.
-COUNT_TTL_SECONDS = 60
+COUNT_TTL_SECONDS = 300
+COUNT_INDEX = [("ws_code", 1), ("status", 1), ("order_type", 1)]
 _count_cache: dict[str, tuple[float, dict]] = {}
 _refreshing: set[str] = set()
 _background: set = set()  # keeps the refresh tasks referenced until they finish
@@ -72,8 +74,13 @@ async def _live_counts(ws_codes: list[str]) -> Optional[dict[str, dict]]:
                     "status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value]}}},
         {"$group": {"_id": {"ws": "$ws_code", "t": "$order_type"}, "n": {"$sum": 1}}},
     ]
+    coll = Order.get_motor_collection()
     try:
-        rows = await Order.get_motor_collection().aggregate(pipeline).to_list(length=None)
+        try:
+            # Counted from the index alone (no order documents read).
+            rows = await coll.aggregate(pipeline, hint=COUNT_INDEX).to_list(length=None)
+        except (OperationFailure, NotImplementedError, TypeError):  # index not built yet (first start)
+            rows = await coll.aggregate(pipeline).to_list(length=None)
     except Exception as e:
         logger.warning("live card counts failed: %s", e)
         return None
