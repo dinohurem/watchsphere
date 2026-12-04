@@ -2257,7 +2257,7 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
 _PRICE_SPAN_RE = re.compile(
     r'(?:hk\$|us\$|s\$|\$|€|£|¥|(?<![a-z])(?:hkd|usdt|usd|eur|gbp|chf|aed|sgd|cny|rmb|jpy)(?![a-z]))'
     r'[ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmMwW](?![a-z]))?'
-    r'|(?<![A-Za-z0-9/\-.])\d[\d,.]*[ \t]?[kKmM]?[ \t]*(?:hkd|usdt|usd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy|€|£|¥|\$)(?![a-z])(?![ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmM])?(?![A-Za-z0-9]))'
+    r'|(?<![A-Za-z0-9/\-.])\d[\d,.]*[ \t]?[kKmM]?[ \t]*(?:hkd|usdt|usd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy|€|£|¥|\$)(?![a-z])(?![ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmM])?(?:u|usdt|usd)?(?![A-Za-z0-9]))'
     r'|(?<![A-Za-z0-9/\-.])\d+(?:[.,]\d+)?[ \t]?[kKmM](?![a-z0-9])',
     re.IGNORECASE,
 )

@@ -45,7 +45,13 @@ _MM_YY_DASH_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])-(2[2-7])(?:y|yr|
 # written years: 2013used, 2021New, 50TH2022, 2022yaer, 2021yr, 2026Y
 _YEAR4_RE = re.compile(r"(?<![0-9])(" + _YEAR4 + r")(?![0-9])")
 # 22Y, 25y, Di25y, 21yr; the digits must not belong to a longer number or a date
-_YEAR2_Y_RE = re.compile(r"(?<![0-9/.\-])(\d{2})\s?(?:y|yr|yrs|yaer|year)(?![a-z])")
+# "50th/22y": a slash after a word is fine; "12/22y" (after a digit) is a month/year date
+_YEAR2_Y_RE = re.compile(r"(?<![0-9.\-])(?<![0-9]/)(\d{2})\s?(?:y|yr|yrs|yaer|year)(?![a-z])")
+# "warranty till 2028 Nov", "valid until 11/2028", "exp 2027": the end of a warranty, not the card date
+_UNTIL_DATE_RE = re.compile(
+    r"\b(?:till|until|untill|valid\s+(?:to|till|until)|expires?|expiry|exp\.?)\s*[:.]?\s*"
+    r"(?:" + _MONTH_NAME + r"[\s.\-/]*)?(?:(?:0?[1-9]|1[0-2])\s?[/.\-]\s?)?(?:" + _YEAR4 + r"|\d{2})"
+    r"(?:\s?(?:y|yr|year))?(?:[\s.\-/]*" + _MONTH_NAME + r")?(?![0-9])")
 
 
 @dataclass
@@ -95,7 +101,7 @@ def _written_year(low: str) -> Optional[int]:
 
 def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
     """Year and month of a line (prices already masked by the caller)."""
-    low = (text or "").lower()
+    low = _UNTIL_DATE_RE.sub(" ", (text or "").lower())
     month: Optional[int] = None
     kind: Optional[str] = None
     comp_year: Optional[int] = None
