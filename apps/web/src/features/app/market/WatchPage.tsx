@@ -136,6 +136,9 @@ interface BookPage {
   summary: BookSummary | null;
 }
 
+const nextBookOffset = (last: BookPage): number | undefined =>
+  last.has_more ? last.offset + last.items.length : undefined;
+
 /** One page (30 rows) of one side of the order book, filtered and sorted by the server. */
 async function fetchBookPage(
   key: string,
@@ -450,7 +453,7 @@ export function WatchPage() {
     enabled: !!bookKey,
     initialPageParam: 0,
     queryFn: ({ pageParam }) => fetchBookPage(bookKey, side, bookFilters, pageParam),
-    getNextPageParam: (last) => (last.has_more ? last.offset + last.items.length : undefined),
+    getNextPageParam: nextBookOffset,
   });
   const bookPages = bookQuery.data?.pages;
   const rows = useMemo(() => bookPages?.flatMap((p) => p.items) ?? [], [bookPages]);
@@ -471,6 +474,8 @@ export function WatchPage() {
       queryKey: ['market', 'book-page', bookKey, other, bookFilters],
       initialPageParam: 0,
       queryFn: ({ pageParam }) => fetchBookPage(bookKey, other, bookFilters, pageParam as number),
+      // Required by newer @tanstack/react-query for prefetchInfiniteQuery.
+      getNextPageParam: nextBookOffset,
     });
   }, [bookKey, side, bookFilters, firstPage, queryClient]);
 
