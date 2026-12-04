@@ -938,6 +938,7 @@ async def import_order_rows(
                 source_image=row_meta.get("source_image"),
                 source_group=row_meta.get("source_group") or group or None,
                 source_run_id=row_meta.get("source_run_id"),
+                match_rule_id=row_meta.get("match_rule_id") or (row.get("_meta") or {}).get("rule_id"),
             ))
             if dup_ws and dup_phone:
                 new_doc = order_docs[-1]

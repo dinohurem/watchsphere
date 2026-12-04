@@ -36,7 +36,8 @@ interface EditImportModalProps {
 }
 
 const EXAMPLE = `{"id": "66f1…a2", "ws_code": "5811/1G", "aliases": ["5811g"], "list_prices": {"HK": 599000, "DE": 69500}}
-{"id": "66f1…b7", "discontinued": true}`
+{"id": "66f1…b7", "discontinued": true}
+{"id": "66f1…c2", "produced_from": 2021, "price_floor": 70000}`
 
 /** Edit existing watches from JSONL or CSV, matched by id. Check first, then Save or Cancel. */
 export function EditImportModal({ open, onClose, onSaved }: EditImportModalProps) {

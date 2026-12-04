@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef } from 'react'
+import { MatchingLimitFields } from '@/features/admin/components/catalog/MatchingLimitFields'
 import { Plus, Search, Edit2, Trash2, Eye, Star, StarOff, BookOpen, X, Download, Upload, PlusCircle, ChevronDown, ChevronUp, FileEdit, ImagePlus, History } from 'lucide-react'
 import { api } from '@/services/api'
 import {
@@ -51,6 +52,10 @@ interface Watch {
   created_at: string
   list_prices?: Record<string, number>
   discontinued?: boolean
+  produced_from?: number | null
+  produced_until?: number | null
+  price_floor?: number | null
+  price_ceiling?: number | null
 }
 
 interface Order {
@@ -166,6 +171,10 @@ interface WatchFormData {
   featured: boolean
   list_prices: Record<string, string>
   discontinued: boolean
+  produced_from: string
+  produced_until: string
+  price_floor: string
+  price_ceiling: string
 }
 
 const emptyForm: WatchFormData = {
@@ -185,6 +194,16 @@ const emptyForm: WatchFormData = {
   featured: false,
   list_prices: {},
   discontinued: false,
+  produced_from: '',
+  produced_until: '',
+  price_floor: '',
+  price_ceiling: '',
+}
+
+/** '' → null (clears the limit), '70,000' → 70000. */
+const limitNumber = (s: string): number | null => {
+  const n = Number(s.replace(/[\s,']/g, ''))
+  return s.trim() === '' || !Number.isFinite(n) ? null : n
 }
 
 const CURRENCIES = [
@@ -499,6 +518,10 @@ export function AdminWatches() {
       featured: watch.featured,
       list_prices: listPricesToForm(watch.list_prices),
       discontinued: Boolean(watch.discontinued),
+      produced_from: watch.produced_from != null ? String(watch.produced_from) : '',
+      produced_until: watch.produced_until != null ? String(watch.produced_until) : '',
+      price_floor: watch.price_floor != null ? String(watch.price_floor) : '',
+      price_ceiling: watch.price_ceiling != null ? String(watch.price_ceiling) : '',
     })
     setShowModal(true)
     setActionMenuOpen(null)
@@ -925,6 +948,10 @@ export function AdminWatches() {
         cover_image: formData.cover_image || undefined,
         list_prices: listPricesToPayload(formData.list_prices),
         discontinued: formData.discontinued,
+        produced_from: limitNumber(formData.produced_from),
+        produced_until: limitNumber(formData.produced_until),
+        price_floor: limitNumber(formData.price_floor),
+        price_ceiling: limitNumber(formData.price_ceiling),
       }
 
       if (editingWatch) {
@@ -1455,6 +1482,12 @@ export function AdminWatches() {
                 onChange={(list_prices) => setFormData({ ...formData, list_prices })}
                 discontinued={formData.discontinued}
                 onDiscontinuedChange={(discontinued) => setFormData({ ...formData, discontinued })}
+              />
+
+              <MatchingLimitFields
+                value={formData}
+                onChange={(patch) => setFormData({ ...formData, ...patch })}
+                wsCode={editingWatch?.ws_code || formData.ws_code}
               />
 
               {/* Row 8: Status, Featured */}
@@ -2415,6 +2448,7 @@ export function AdminWatches() {
                 </p>
                 <p><code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">brand</code> and <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">model</code> are required. Everything else is optional. <strong>CSV</strong> works too (same columns; lists separated by <code>|</code>).</p>
                 <p>List prices: <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">{'"list_prices": {"HK": 599000, "DE": 69500}'}</code> or <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">list_price_HK</code> columns; <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">discontinued</code> true/false.</p>
+                <p>Matching limits: <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">produced_from</code> / <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">produced_until</code> (year) and <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">price_floor</code> / <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">price_ceiling</code> (USD); null clears one.</p>
               </div>
 
               <details className="text-sm">

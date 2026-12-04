@@ -46,10 +46,13 @@ STRING_FIELDS = (
 REQUIRED_FIELDS = ("brand", "model")
 BOOL_FIELDS = ("featured", "trending", "is_popular_search", "discontinued")
 LIST_FIELDS = ("oem_references", "aliases")
+# Matching rules: production years and hard USD price limits (empty = no limit).
+YEAR_FIELDS = ("produced_from", "produced_until")
+USD_FIELDS = ("price_floor", "price_ceiling")
 STATUS_VALUES = ("draft", "active")
 
 # Every field the edit import can change (canonical Watch attribute names).
-EDITABLE_FIELDS = STRING_FIELDS + BOOL_FIELDS + LIST_FIELDS + ("status", "list_prices")
+EDITABLE_FIELDS = STRING_FIELDS + BOOL_FIELDS + LIST_FIELDS + YEAR_FIELDS + USD_FIELDS + ("status", "list_prices")
 
 # Import column → Watch attribute.
 KEY_ALIASES = {
@@ -76,7 +79,7 @@ LIST_PRICE_PREFIX = "list_price_"
 EXPORT_COLUMNS = [
     "id", "brand", "model", "collection", "reference", "oem_references", "ws_code", "dial",
     "bracelet", "aliases", "description", "status", "image", "featured", "trending", "popular",
-    "discontinued",
+    "discontinued", "produced_from", "produced_until", "price_floor", "price_ceiling",
 ]
 LIST_SEPARATOR = "|"
 
@@ -326,6 +329,31 @@ def normalize_row(raw: Any, *, allow_legacy: bool = False) -> NormalizedRow:
                 value = None
             try:
                 result.values[key] = None if value is None else parse_list(value)
+            except ValueError as exc:
+                result.errors.append(f"{key}: {exc}")
+            continue
+
+        if key in YEAR_FIELDS:
+            if value is None or (isinstance(value, str) and value.strip().lower() in ("", "null")):
+                result.values[key] = None
+                continue
+            try:
+                year = int(float(str(value).strip()))
+            except ValueError:
+                result.errors.append(f"{key}: expected a year")
+                continue
+            if not 1900 <= year <= 2100:
+                result.errors.append(f"{key}: {year} is not a year")
+                continue
+            result.values[key] = year
+            continue
+
+        if key in USD_FIELDS:
+            if value is None or (isinstance(value, str) and value.strip().lower() in ("", "null")):
+                result.values[key] = None
+                continue
+            try:
+                result.values[key] = parse_price(value)
             except ValueError as exc:
                 result.errors.append(f"{key}: {exc}")
             continue
@@ -1000,6 +1028,10 @@ def export_record(w: Dict[str, Any]) -> Dict[str, Any]:
         "trending": bool(w.get("trending")),
         "popular": bool(w.get("is_popular_search")),
         "discontinued": bool(w.get("discontinued")),
+        "produced_from": w.get("produced_from"),
+        "produced_until": w.get("produced_until"),
+        "price_floor": _num(w.get("price_floor")),
+        "price_ceiling": _num(w.get("price_ceiling")),
         "list_prices": {c: _num(prices[c]) for c in LIST_PRICE_COUNTRY_CODES if c in prices},
     }
 

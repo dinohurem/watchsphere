@@ -879,6 +879,8 @@ async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
                 "images": list(w.images or []),
                 "list_prices": dict(getattr(w, "list_prices", None) or {}),
                 "status": getattr(getattr(w, "status", None), "value", None) or str(getattr(w, "status", "") or ""),
+                "produced_from": getattr(w, "produced_from", None),
+                "produced_until": getattr(w, "produced_until", None),
             })
 
     by_ws_code = {}
@@ -5061,6 +5063,18 @@ async def process_generation(
 
         logger.info(f"AI verification applied: {len(verdict_lookup)} verdicts, {len(matched_to_demote)} demoted")
 
+    # --- Matching rules (admin page): run after the AI, before the price checks ---
+    rule_counts: dict = {}
+    try:
+        from app.services import matching_rules as _mr
+        _ruleset = await _mr.load_ruleset()
+        rule_counts = _mr.apply_to_buckets(_ruleset, mode, matched_rows, needs_review_rows, discarded_rows)
+        if rule_counts:
+            logger.info(f"process_generation: matching rules decided {sum(rule_counts.values())} row(s): {rule_counts}")
+    except Exception as e:  # a broken rule never stops a run
+        _ruleset = None
+        logger.warning(f"process_generation: matching rules skipped: {e}")
+
     # Generate suggested-additions CSV (watches identified by AI but not in catalog)
     suggested_csv = ""
     unique_suggestions = []
@@ -5289,6 +5303,20 @@ async def process_generation(
         report=_report,
     )
 
+    if _ruleset is not None and matched_via_image_rows:
+        try:
+            more = _mr.apply_to_buckets(_ruleset, mode, matched_via_image_rows, needs_review_rows,
+                                        discarded_rows, include_review=False)
+            for k, v in more.items():
+                rule_counts[k] = rule_counts.get(k, 0) + v
+        except Exception as e:
+            logger.warning(f"process_generation: matching rules on image rows skipped: {e}")
+    if rule_counts:
+        try:
+            await _mr.record_hits(rule_counts)
+        except Exception as e:
+            logger.warning(f"process_generation: rule counters not saved: {e}")
+
     await _report("dedup", 88, "Deduplicating rows...")
 
     # --- Dedup matched rows: (ws_code, phone, price, currency, month_year) ---
@@ -5461,6 +5489,8 @@ def _structured_row(row: dict) -> dict:
         "currency_unknown": bool(row.get("_currency_unknown")),
         "ai_reason": row.get("_ai_reason"),
         "review_reason": row.get("Review Reason") or row.get("_review_reason"),
+        "rule_id": row.get("_rule_id"),
+        "rule_review": bool(row.get("_rule_review")),
     }
     return out
 

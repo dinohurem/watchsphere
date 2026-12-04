@@ -58,6 +58,10 @@ class WatchResponse(BaseModel):
     aliases: List[str] = []
     list_prices: dict = {}
     discontinued: bool = False
+    produced_from: Optional[int] = None
+    produced_until: Optional[int] = None
+    price_floor: Optional[float] = None
+    price_ceiling: Optional[float] = None
 
     class Config:
         from_attributes = True
@@ -120,6 +124,10 @@ class WatchCreate(BaseModel):
     aliases: List[str] = []
     list_prices: dict = {}
     discontinued: bool = False
+    produced_from: Optional[int] = None
+    produced_until: Optional[int] = None
+    price_floor: Optional[float] = None
+    price_ceiling: Optional[float] = None
 
 
 class WatchUpdate(BaseModel):
@@ -148,6 +156,10 @@ class WatchUpdate(BaseModel):
     aliases: Optional[List[str]] = None
     list_prices: Optional[dict] = None
     discontinued: Optional[bool] = None
+    produced_from: Optional[int] = None
+    produced_until: Optional[int] = None
+    price_floor: Optional[float] = None
+    price_ceiling: Optional[float] = None
 
 
 # ============== PUBLIC ENDPOINTS ==============
@@ -806,6 +818,10 @@ def _admin_watch_dict(watch: Watch) -> dict:
         "aliases": watch.aliases,
         "list_prices": watch.list_prices or {},
         "discontinued": watch.discontinued,
+        "produced_from": watch.produced_from,
+        "produced_until": watch.produced_until,
+        "price_floor": watch.price_floor,
+        "price_ceiling": watch.price_ceiling,
     }
 
 
@@ -1117,6 +1133,10 @@ async def admin_create_watch(
         aliases=watch_data.aliases,
         list_prices=_clean_list_prices(watch_data.list_prices),
         discontinued=watch_data.discontinued,
+        produced_from=watch_data.produced_from,
+        produced_until=watch_data.produced_until,
+        price_floor=watch_data.price_floor,
+        price_ceiling=watch_data.price_ceiling,
     )
     if not watch.cover_image_thumbnail:
         await _fill_thumbnail(watch)

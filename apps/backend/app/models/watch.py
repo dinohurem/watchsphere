@@ -56,6 +56,12 @@ class Watch(Document):
     list_prices: Dict[str, float] = Field(default_factory=dict)
     # Discontinued → app shows "Discontinued" for every country instead of a list price.
     discontinued: bool = False
+    # Matching rules (Kenan, Dec 2026): an offer whose year is outside the production years,
+    # or whose USD price is outside floor / ceiling, goes to review instead of becoming an order.
+    produced_from: Optional[int] = None
+    produced_until: Optional[int] = None
+    price_floor: Optional[float] = None  # USD
+    price_ceiling: Optional[float] = None  # USD
 
     # Status & Visibility
     status: WatchStatus = WatchStatus.DRAFT

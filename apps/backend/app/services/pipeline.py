@@ -816,6 +816,7 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
             "source_text": row_source_text(row) or None,
             "source_group": group_name,
             "source_run_id": run_id,
+            "match_rule_id": row_meta(row).get("rule_id"),
             **more,
         }
         return r
@@ -837,7 +838,14 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
             unsure_rows.append(dict(row, _reason=detail))
         return verdict is None
 
-    auto = [tag(r, "exact") for r in buckets.get("matched", []) if passes_same_line(r)]
+    def by_rule(row: dict) -> bool:
+        # A matching rule's assignment is the admin's decision; the spelling check does not
+        # second-guess it.
+        meta = row_meta(row)
+        return bool(meta.get("rule_id")) and not meta.get("rule_review")
+
+    auto = [tag(r, "rule") for r in buckets.get("matched", []) if by_rule(r)]
+    auto += [tag(r, "exact") for r in buckets.get("matched", []) if not by_rule(r) and passes_same_line(r)]
     auto += [tag(r, "image") for r in buckets.get("matched_via_image", []) if passes_same_line(r)]
 
     # needs_review → AI
@@ -848,6 +856,12 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
         if meta.get("currency_unknown"):
             r = dict(row)
             r["_reason"] = "Unknown currency"
+            unsure_rows.append(r)
+            continue
+        if meta.get("rule_review"):
+            # A matching rule sent it to review: the AI must not match it again.
+            r = dict(row)
+            r["_reason"] = meta.get("review_reason") or f"Matching rule {meta.get('rule_id')}"
             unsure_rows.append(r)
             continue
         rid = str(i)
