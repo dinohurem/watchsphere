@@ -40,6 +40,7 @@ export interface PriceListing {
   source_group: string | null
   remarks: string | null
   match_method: string | null
+  match_rule_id?: string | null
   excluded: boolean
   outlier: OutlierInfo | null
   not_counted_reason?: string
@@ -236,6 +237,16 @@ export function ListingRow({
       </td>
       <td className="px-3 py-2 text-xs text-gray-600 max-w-xs whitespace-pre-wrap break-words">
         {listing.source_text || '–'}
+        {listing.match_rule_id && (
+          <div className="mt-1">
+            <a
+              href={`/admin/matching-rules?q=${encodeURIComponent(listing.match_rule_id)}`}
+              className="inline-block rounded bg-indigo-50 px-1.5 py-0.5 text-indigo-700 hover:underline"
+            >
+              Rule: {listing.match_rule_id}
+            </a>
+          </div>
+        )}
         {listing.not_counted_reason && (
           <div className="mt-1 text-gray-400">Not counted: {listing.not_counted_reason}</div>
         )}

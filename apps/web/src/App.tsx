@@ -51,6 +51,7 @@ const AdminApproval = lazy(() => import('./features/admin/pages/AdminApproval').
 const AdminBulkFix = lazy(() => import('./features/admin/pages/AdminBulkFix').then(m => ({ default: m.AdminBulkFix })))
 const AdminPriceCheck = lazy(() => import('./features/admin/pages/AdminPriceCheck').then(m => ({ default: m.AdminPriceCheck })))
 const AdminRemarks = lazy(() => import('./features/admin/pages/AdminRemarks').then(m => ({ default: m.AdminRemarks })))
+const AdminMatchingRules = lazy(() => import('./features/admin/pages/AdminMatchingRules').then(m => ({ default: m.AdminMatchingRules })))
 const AdminActivity = lazy(() => import('./features/admin/pages/AdminActivity').then(m => ({ default: m.AdminActivity })))
 const AdminBilling = lazy(() => import('./features/admin/pages/AdminBilling').then(m => ({ default: m.AdminBilling })))
 const AdminSettings = lazy(() => import('./features/admin/pages/AdminSettings').then(m => ({ default: m.AdminSettings })))
@@ -176,6 +177,7 @@ function App() {
           <Route path="whatsapp-bridge" element={<AdminWhatsAppBridge />} />
           <Route path="wtb-wts" element={<AdminWtbWtsGenerator />} />
           <Route path="remarks" element={<AdminRemarks />} />
+          <Route path="matching-rules" element={<AdminMatchingRules />} />
           <Route path="approval" element={<AdminApproval />} />
           <Route path="price-check" element={<AdminPriceCheck />} />
           <Route path="bulk-fix" element={<AdminBulkFix />} />

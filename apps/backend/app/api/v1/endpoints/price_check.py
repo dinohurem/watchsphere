@@ -58,6 +58,7 @@ def listing_payload(l: ms.Listing, currency: str, rates: dict, outlier: Optional
         "remarks": getattr(o, "remarks", None),
         "price_approved": bool(getattr(o, "price_approved", False)),
         "match_method": getattr(o, "match_method", None),
+        "match_rule_id": getattr(o, "match_rule_id", None),
         "excluded": l.excluded,
         "active": l.active,
         "outlier": (

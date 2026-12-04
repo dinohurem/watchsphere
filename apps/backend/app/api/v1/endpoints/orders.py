@@ -1811,7 +1811,7 @@ async def admin_export_orders_csv(
         "Reference", "Brand", "Model", "Collection", "OEM-References", "Dial",
         "Bracelet", "WS-Code", "Aliases", "Description", "Order Type",
         "Price", "Currency", "Condition", "Country", "User Name",
-        "Has Box", "Has Papers", "Notes", "Created At",
+        "Has Box", "Has Papers", "Notes", "Created At", "Match Rule",
     ])
 
     for order in orders:
@@ -1837,6 +1837,7 @@ async def admin_export_orders_csv(
             "Yes" if order.has_papers else "No",
             order.notes or "",
             order.created_at.isoformat() if order.created_at else "",
+            getattr(order, "match_rule_id", None) or "",
         ])
 
     output.seek(0)

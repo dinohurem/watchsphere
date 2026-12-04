@@ -54,6 +54,7 @@ async def connect_to_mongo():
     from app.models.order_fix import OrderFixBatch, OrderFixItem, OrderArchive
     from app.models.approval_file import ApprovalFileBatch, ApprovalFileItem, ApprovalFileSnapshot
     from app.models.parser_audit import ParserAuditReport
+    from app.models.matching_rule import MatchingRule, MatchingRuleHit
 
     models = [
         User, Watch, Message, Conversation,
@@ -75,6 +76,7 @@ async def connect_to_mongo():
         OrderFixBatch, OrderFixItem, OrderArchive,
         ApprovalFileBatch, ApprovalFileItem, ApprovalFileSnapshot,
         ParserAuditReport,
+        MatchingRule, MatchingRuleHit,
     ]
     database = mongodb_client[settings.MONGODB_DB_NAME]
     try:

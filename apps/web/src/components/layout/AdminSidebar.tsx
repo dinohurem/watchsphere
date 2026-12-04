@@ -24,6 +24,7 @@ import {
   FileOutput,
   Radio,
   Tags,
+  GitBranch,
   ClipboardCheck,
   Scale,
   ShieldAlert,
@@ -85,6 +86,7 @@ const adminNavigationConfig: NavSection[] = [
     items: [
       { nameKey: 'sidebar.wtbWtsGenerator', to: '/admin/wtb-wts', icon: FileOutput },
       { nameKey: 'sidebar.remarks', to: '/admin/remarks', icon: Tags, label: 'Remarks' },
+      { nameKey: 'sidebar.matchingRules', to: '/admin/matching-rules', icon: GitBranch, label: 'Matching rules' },
       { nameKey: 'sidebar.approval', to: '/admin/approval', icon: ClipboardCheck, label: 'Approval' },
       { nameKey: 'sidebar.priceCheck', to: '/admin/price-check', icon: Scale, label: 'Price check' },
       { nameKey: 'sidebar.bulkFix', to: '/admin/bulk-fix', icon: Wrench, label: 'Bulk fix' },

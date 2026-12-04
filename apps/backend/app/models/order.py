@@ -132,6 +132,11 @@ class Order(Document):
     source_image: Optional[str] = None
     source_group: Optional[str] = None
     source_run_id: Optional[str] = None
+    # Matching rule that decided this order's watch (matching rules page), None = AI / exact
+    match_rule_id: Optional[str] = None
+    # Set when a rule was applied to this existing order from the rules page: the previous
+    # watch and status, so the page can undo it ({rule_id, at, previous_ws_code, previous_status}).
+    rule_applied: Optional[dict] = None
     # First time this dealer+watch+price was seen; a repost in another group only bumps
     # last_seen_at and never triggers a push (spec §1.11).
     first_seen_at: Optional[datetime] = None
