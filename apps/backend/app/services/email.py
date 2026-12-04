@@ -218,7 +218,7 @@ class EmailService:
             </span>
         </div>
         <p style="color: #666666; font-size: 14px; line-height: 22px; margin: 0 0 20px;">
-            This code will expire in 15 minutes. If you didn't request this code, please ignore this email.
+            This code will expire in {settings.EMAIL_OTP_EXPIRY_MINUTES} minutes. If you didn't request this code, please ignore this email.
         </p>
         """
 
@@ -233,7 +233,7 @@ Thank you for signing up! Please use the verification code below to complete you
 
 {verification_code}
 
-This code will expire in 15 minutes. If you didn't request this code, please ignore this email.
+This code will expire in {settings.EMAIL_OTP_EXPIRY_MINUTES} minutes. If you didn't request this code, please ignore this email.
 
 © 2026 WatchSphere. All rights reserved.
         """
