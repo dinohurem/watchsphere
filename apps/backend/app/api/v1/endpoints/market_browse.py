@@ -164,11 +164,54 @@ async def _signal_codes(signal: str, brand: Optional[str], direction: Optional[s
         return []
 
 
-def _rank(watches: list[Watch], ranked_codes: list[str]) -> list[Watch]:
+# Signal rankings (which WS codes are top movers, rising, ...) come from the stored market stats,
+# which change on imports and the daily run. Ranking them on every Market request took ~1 s.
+RANKING_TTL_SECONDS = 300
+_ranking_cache: dict[tuple, tuple[float, list]] = {}
+_ranking_refresh: dict[tuple, asyncio.Task] = {}
+
+
+def clear_ranking_cache() -> None:
+    _ranking_cache.clear()
+    _ranking_refresh.clear()
+
+
+async def _cached_ranking(key: tuple, compute) -> list:
+    """compute() kept RANKING_TTL_SECONDS; an expired entry is served and recomputed in the
+    background. Empty results are not kept (stats may just not exist yet)."""
+    async def refresh() -> list:
+        value = await compute()
+        if value:
+            _ranking_cache[key] = (time.monotonic() + RANKING_TTL_SECONDS, value)
+        return value
+
+    hit = _ranking_cache.get(key)
+    if hit is None:
+        return await refresh()
+    task = _ranking_refresh.get(key)
+    if hit[0] <= time.monotonic() and (task is None or task.done()):
+        _ranking_refresh[key] = asyncio.create_task(refresh())
+    return hit[1]
+
+
+async def _active_signal_codes(sig: str, dirn: str) -> list[str]:
+    codes = await _signal_codes(sig, None, dirn)
+    if not codes:
+        return []
+    # Stats exist for every ordered WS code; only active catalog watches are shown, so
+    # filter before paging or offsets drift and the client re-appends the tail forever.
+    active = set(await Watch.get_motor_collection().distinct(
+        "ws_code", {"ws_code": {"$in": codes}, "status": WatchStatus.ACTIVE.value}
+    ))
+    return [c for c in codes if c in active]
+
+
+def _rank_rows(rows: list[dict], ranked_codes: list[str]) -> list[dict]:
+    """Ranked codes first, in rank order; the rest by listing volume, then WS code."""
     pos = {c: i for i, c in enumerate(ranked_codes)}
     big = len(pos) + 1
-    return sorted(watches, key=lambda w: (pos.get(w.ws_code, big), -(w.order_count or 0),
-                                          w.ws_code or ""))
+    return sorted(rows, key=lambda r: (pos.get(r.get("ws_code"), big), -(r.get("order_count") or 0),
+                                       r.get("ws_code") or ""))
 
 
 # ============================================================================================
@@ -201,14 +244,7 @@ async def market_cards(
         raise HTTPException(status_code=422, detail="direction must be 'most' or 'least'")
 
     if not brand:
-        codes = await _signal_codes(sig, None, dirn)
-        if codes:
-            # Stats exist for every ordered WS code; only active catalog watches are shown, so
-            # filter before paging or offsets drift and the client re-appends the tail forever.
-            active = set(await Watch.get_motor_collection().distinct(
-                "ws_code", {"ws_code": {"$in": codes}, "status": WatchStatus.ACTIVE.value}
-            ))
-            codes = [c for c in codes if c in active]
+        codes = await _cached_ranking(("all", sig, dirn), lambda: _active_signal_codes(sig, dirn))
         if codes:
             page_codes = codes[offset:offset + limit]
             docs = await Watch.find(In(Watch.ws_code, page_codes),
@@ -228,11 +264,17 @@ async def market_cards(
         return {"items": await cards_for_watches(docs), "total": total}
 
     q = _catalog_query(brand, collection, model, reference)
-    watches = await Watch.find(q).to_list()
-    ranked = await _signal_codes("top_movers", watches[0].brand if watches else brand, None)
-    ordered = _rank(watches, ranked)
-    page = ordered[offset:offset + limit]
-    return {"items": await cards_for_watches(page), "total": len(ordered)}
+    # Rank on the few fields the order needs; full documents only for the page (a brand has
+    # ~1,700 watches: loading them all took 1.5-5 s for 24 cards).
+    rows = await Watch.get_motor_collection().find(
+        q, {"ws_code": 1, "order_count": 1, "brand": 1}).to_list(length=None)
+    rank_brand = rows[0].get("brand") if rows else brand
+    ranked = await _cached_ranking(("brand", rank_brand),
+                                   lambda: _signal_codes("top_movers", rank_brand, None))
+    page_ids = [r["_id"] for r in _rank_rows(rows, ranked)[offset:offset + limit]]
+    by_id = {w.id: w for w in await Watch.find(In(Watch.id, page_ids)).to_list()}
+    page = [by_id[i] for i in page_ids if i in by_id]
+    return {"items": await cards_for_watches(page), "total": len(rows)}
 
 
 # The tab order counts every active order (2-10 s); it changes slowly, so it is kept a while.

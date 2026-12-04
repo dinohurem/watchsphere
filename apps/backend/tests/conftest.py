@@ -95,6 +95,8 @@ def _clear_market_caches():
 
     market_cards.clear_count_cache()
     market_browse.clear_brand_tabs_cache()
+    market_browse.clear_ranking_cache()
     yield
     market_cards.clear_count_cache()
     market_browse.clear_brand_tabs_cache()
+    market_browse.clear_ranking_cache()
