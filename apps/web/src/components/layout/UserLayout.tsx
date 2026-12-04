@@ -1,4 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { signOut } from '@/features/app/account/signOut'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import {
@@ -50,7 +52,6 @@ export function UserLayout() {
   ]
   const user = useAuthStore((state) => state.user)
   const isAdmin = useAuthStore((state) => state.isAdmin)
-  const logout = useAuthStore((state) => state.logout)
   const updateUser = useAuthStore((state) => state.updateUser)
   const totalUnread = useChatStore((state) => state.totalUnread)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
@@ -140,10 +141,11 @@ export function UserLayout() {
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  const handleLogout = () => {
-    logout()
-    navigate('/login')
-  }
+  const queryClient = useQueryClient()
+
+  // signOut also removes the stored tokens; without that the session was restored on the next
+  // load and an admin landed on /admin again
+  const handleLogout = () => signOut(navigate, () => queryClient.clear())
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault()

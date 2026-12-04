@@ -1,4 +1,6 @@
 import { useState, useEffect } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { signOut } from '@/features/app/account/signOut'
 import { Bell, Search, LogOut } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
@@ -9,7 +11,6 @@ export function Header() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const user = useAuthStore((state) => state.user)
-  const logout = useAuthStore((state) => state.logout)
   const [notificationCount, setNotificationCount] = useState(0)
 
   // Fetch unread notification count
@@ -40,10 +41,11 @@ export function Header() {
     currentHour < 12 ? t('header.goodMorning') :
     currentHour < 18 ? t('header.goodAfternoon') : t('header.goodEvening')
 
-  const handleLogout = () => {
-    logout()
-    navigate('/login')
-  }
+  const queryClient = useQueryClient()
+
+  // signOut also removes the stored tokens; without that the session was restored on the next
+  // load and an admin landed on /admin again
+  const handleLogout = () => signOut(navigate, () => queryClient.clear())
 
   return (
     <header className="bg-white border-b h-16 flex items-center justify-between px-6">
