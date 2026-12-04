@@ -765,6 +765,9 @@ async def get_order_book_page(
     highlight: Optional[str] = Query(default=None, description="Order ids to keep visible, comma-separated"),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=BOOK_PAGE_SIZE, ge=1, le=BOOK_PAGE_MAX),
+    context: int = Query(default=0, ge=0, le=BOOK_PAGE_MAX,
+                         description="With highlight: start this many rows above the highlighted one "
+                                     "instead of at row 0 (the app loads the rows above on demand)"),
 ) -> Any:
     """One page of a watch's WTS or WTB table, filtered and sorted on the server.
 
@@ -807,7 +810,12 @@ async def get_order_book_page(
         (i for i, r in enumerate(arranged) if str(r["_id"]) in highlight_ids), None)
     page_limit = limit
     if offset == 0 and highlight_index is not None:
-        page_limit = min(max(limit, highlight_index + limit), BOOK_HIGHLIGHT_MAX)
+        if context:
+            # A window around the marked row: a few rows above it and a page below.
+            offset = max(0, highlight_index - context)
+            page_limit = highlight_index - offset + limit
+        else:
+            page_limit = min(max(limit, highlight_index + limit), BOOK_HIGHLIGHT_MAX)
     page_ids = [r["_id"] for r in arranged[offset:offset + page_limit]]
 
     docs = {o.id: o for o in await Order.find({"_id": {"$in": page_ids}}).to_list()}
@@ -824,7 +832,7 @@ async def get_order_book_page(
 
     highlight_side = None
     summary = None
-    if offset == 0:
+    if offset == 0 or (context and highlight_index is not None):
         if highlight_ids:
             valid_ids = [PydanticObjectId(h) for h in highlight_ids if PydanticObjectId.is_valid(h)]
             marked = await Order.get_motor_collection().find_one(

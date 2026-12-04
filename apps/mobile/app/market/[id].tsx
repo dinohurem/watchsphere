@@ -517,9 +517,13 @@ interface BookPageMeta {
   hasMore: boolean;
   /** Rows on this side before the location / year / period filters. */
   sideTotal: number;
+  /** Position of the first loaded row: > 0 when opened at a highlighted listing further down. */
+  start: number;
 }
 
-const EMPTY_BOOK_META: BookPageMeta = { total: 0, hasMore: false, sideTotal: 0 };
+const EMPTY_BOOK_META: BookPageMeta = { total: 0, hasMore: false, sideTotal: 0, start: 0 };
+// Opened at a highlighted listing: rows shown above it; the rest above load on demand.
+const HIGHLIGHT_CONTEXT = 3;
 
 /** MM/YY for display; bare years and ranges stay as they are. */
 function formatBookDate(dateStr: string | undefined): string {
@@ -1196,6 +1200,13 @@ export default function WatchDetailsScreen() {
     months: selectedMonths.join(',') || undefined,
     highlight: highlightIds.join(',') || undefined,
   });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const sideMetaOf = (d: any): BookPageMeta => ({
+    total: d?.total ?? 0,
+    hasMore: !!d?.has_more,
+    sideTotal: d?.side_total ?? 0,
+    start: d?.offset ?? 0,
+  });
   const bookPath = () => `/orders/book-page/${encodeURIComponent(wsCodeParam || reference || id || '')}`;
 
   /** First page of both sides (30 rows each) and the numbers around the table. */
@@ -1205,16 +1216,19 @@ export default function WatchDetailsScreen() {
       setBuyOrders(GUIDE_MOCK_BUY_ORDERS);
       setSellOrders(GUIDE_MOCK_SELL_ORDERS);
       setBookMeta({
-        wts: { total: GUIDE_MOCK_SELL_ORDERS.length, hasMore: false, sideTotal: GUIDE_MOCK_SELL_ORDERS.length },
-        wtb: { total: GUIDE_MOCK_BUY_ORDERS.length, hasMore: false, sideTotal: GUIDE_MOCK_BUY_ORDERS.length },
+        wts: { total: GUIDE_MOCK_SELL_ORDERS.length, hasMore: false, sideTotal: GUIDE_MOCK_SELL_ORDERS.length, start: 0 },
+        wtb: { total: GUIDE_MOCK_BUY_ORDERS.length, hasMore: false, sideTotal: GUIDE_MOCK_BUY_ORDERS.length, start: 0 },
       });
       setOrdersLoading(false);
       return;
     }
     try {
+      // From a push / Activity: open at the marked listing (a few rows above it and a page
+      // below) instead of loading and mounting every row before it.
+      const context = highlightIds.length > 0 ? HIGHLIGHT_CONTEXT : undefined;
       const [sellRes, buyRes] = await Promise.all([
-        api.get(bookPath(), { params: bookParams('wts', 0) }),
-        api.get(bookPath(), { params: bookParams('wtb', 0) }),
+        api.get(bookPath(), { params: { ...bookParams('wts', 0), context } }),
+        api.get(bookPath(), { params: { ...bookParams('wtb', 0), context } }),
       ]);
       if (!alive.current || generation !== bookGeneration.current) return;
       const sell = sellRes.data;
@@ -1223,10 +1237,7 @@ export default function WatchDetailsScreen() {
       const formattedBuyOrders: OrderBookItem[] = (buy?.items || []).map(toOrderBookItem);
       setSellOrders(formattedSellOrders);
       setBuyOrders(formattedBuyOrders);
-      setBookMeta({
-        wts: { total: sell?.total ?? 0, hasMore: !!sell?.has_more, sideTotal: sell?.side_total ?? 0 },
-        wtb: { total: buy?.total ?? 0, hasMore: !!buy?.has_more, sideTotal: buy?.side_total ?? 0 },
-      });
+      setBookMeta({ wts: sideMetaOf(sell), wtb: sideMetaOf(buy) });
 
       const summary = sell?.summary || buy?.summary;
       if (summary) {
@@ -1271,7 +1282,7 @@ export default function WatchDetailsScreen() {
     loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
-      const { data } = await api.get(bookPath(), { params: bookParams(side, loaded) });
+      const { data } = await api.get(bookPath(), { params: bookParams(side, bookMeta[side].start + loaded) });
       if (!alive.current || generation !== bookGeneration.current) return;
       const next: OrderBookItem[] = (data?.items || []).map(toOrderBookItem);
       const append = (prev: OrderBookItem[]) => {
@@ -1292,6 +1303,50 @@ export default function WatchDetailsScreen() {
     }
   };
   loadMoreRef.current = loadMoreOrders;
+
+  // Rows prepended above the visible ones must not push the screen down: the content grows by
+  // the new rows' height and the scroll position follows it.
+  const scrollYRef = useRef(0);
+  const contentHRef = useRef(0);
+  const keepPositionFrom = useRef<number | null>(null);
+  const onContentSize = useCallback((_w: number, h: number) => {
+    if (keepPositionFrom.current !== null) {
+      const grew = h - keepPositionFrom.current;
+      keepPositionFrom.current = null;
+      if (grew > 0) scrollRef.current?.scrollTo({ y: scrollYRef.current + grew, animated: false });
+    }
+    contentHRef.current = h;
+  }, []);
+
+  /** The 30 rows above the first loaded one (opened at a highlighted listing). */
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const loadEarlierOrders = async () => {
+    const side: BookSide = selectedTab === 'Buy' ? 'wtb' : 'wts';
+    const start = bookMeta[side].start;
+    if (start <= 0 || loadingEarlier) return;
+    const generation = bookGeneration.current;
+    const from = Math.max(0, start - ROW_PAGE);
+    setLoadingEarlier(true);
+    try {
+      const { data } = await api.get(bookPath(), {
+        params: { ...bookParams(side, from), limit: start - from, highlight: undefined },
+      });
+      if (!alive.current || generation !== bookGeneration.current) return;
+      const earlier: OrderBookItem[] = (data?.items || []).map(toOrderBookItem);
+      const prepend = (prev: OrderBookItem[]) => {
+        const seen = new Set(prev.map((o) => o.id));
+        return [...earlier.filter((o) => !seen.has(o.id)), ...prev];
+      };
+      keepPositionFrom.current = contentHRef.current;
+      if (side === 'wtb') setBuyOrders(prepend);
+      else setSellOrders(prepend);
+      setBookMeta((prev) => ({ ...prev, [side]: { ...prev[side], start: from } }));
+    } catch (error) {
+      console.error('Failed to load earlier listings:', error);
+    } finally {
+      setLoadingEarlier(false);
+    }
+  };
 
   // Currency-aware formatting helpers
   const currencyPrefix = watch.currency !== 'EUR' ? `${watch.currency} ` : '€';
@@ -1406,7 +1461,11 @@ export default function WatchDetailsScreen() {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
         onScrollBeginDrag={highlightActive ? dismissHighlight : undefined}
-        onScroll={v2Enabled ? undefined : onTableScroll}
+        onScroll={v2Enabled ? undefined : (e) => {
+          scrollYRef.current = e.nativeEvent.contentOffset.y;
+          onTableScroll(e);
+        }}
+        onContentSizeChange={onContentSize}
         scrollEventThrottle={64}
       >
         {/* Hero Image with gradient background that extends to price section */}
@@ -1588,7 +1647,7 @@ export default function WatchDetailsScreen() {
                 >
                   <Text style={[styles.v2OffFilterButtonText, (selectedYears.length > 0 || selectedMonths.length > 0) && styles.v2OffFilterButtonTextActive]}>
                     {selectedYears.length > 0 || selectedMonths.length > 0
-                      ? `${selectedMonths.length > 0 ? selectedMonths.map(m => String(m).padStart(2, '0')).join(',') + '/' : ''}${selectedYears.length > 0 ? selectedYears.join(',') : 'All'}`
+                      ? `${selectedMonths.length > 0 ? selectedMonths.map(m => String(m).padStart(2, '0')).join(', ') + '/' : ''}${selectedYears.length > 0 ? selectedYears.join(', ') : 'All'}`
                       : 'Year'}
                   </Text>
                   {(selectedYears.length > 0 || selectedMonths.length > 0) && (
@@ -1835,6 +1894,20 @@ export default function WatchDetailsScreen() {
               <Text style={[styles.tableHeaderCell, { flex: v2Enabled ? 0.7 : 0.55, textAlign: 'center' }]}>Chat</Text>
             </View>
 
+            {!v2Enabled && !ordersLoading && sideMeta.start > 0 ? (
+              <View style={styles.loadMoreRow}>
+                {loadingEarlier ? (
+                  <ActivityIndicator color="#999999" />
+                ) : (
+                  <TouchableOpacity onPress={loadEarlierOrders} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                    <Text style={styles.loadMoreText}>
+                      Show {sideMeta.start} listing{sideMeta.start === 1 ? '' : 's'} above
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            ) : null}
+
             {/* Rows - use dynamic data from API with filters applied */}
             <SkeletonCrossFade
               loading={ordersLoading}
@@ -1847,7 +1920,9 @@ export default function WatchDetailsScreen() {
               <View style={styles.orderBookEmptyState}>
                 <Text style={styles.orderBookEmptyText}>
                   {sideMeta.sideTotal > 0
-                    ? 'No listings in this period'
+                    ? selectedLocations.length > 0 || selectedYears.length > 0 || selectedMonths.length > 0
+                      ? 'No listings match these filters'
+                      : 'No listings in this period'
                     : `No ${selectedTab === 'Buy' ? 'WTB' : 'WTS'} listings for this watch yet`}
                 </Text>
               </View>
@@ -2000,7 +2075,7 @@ export default function WatchDetailsScreen() {
                 ) : (
                   <TouchableOpacity onPress={loadMoreOrders} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
                     <Text style={styles.loadMoreText}>
-                      Show more ({Math.max(sideMeta.total - currentOrders.length, 0)})
+                      Show more ({Math.max(sideMeta.total - sideMeta.start - currentOrders.length, 0)})
                     </Text>
                   </TouchableOpacity>
                 )}

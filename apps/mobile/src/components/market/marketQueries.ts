@@ -79,6 +79,10 @@ export async function prefetchMarket({
 }: { signals?: Signal[]; brands?: string[] } = {}) {
   const all = [
     ...signals.map((signal) => cardsParams({ signal })),
+    // The Most / Least toggle of the retail options switches instantly too.
+    ...signals
+      .filter((signal) => signal === 'above_retail' || signal === 'below_retail')
+      .map((signal) => cardsParams({ signal, direction: 'least' })),
     ...brands.map((brand) => cardsParams({ brand })),
   ];
   const queue = [...all];
