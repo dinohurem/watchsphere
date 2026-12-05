@@ -119,6 +119,8 @@ function toOrder(o: any): OrderBookItem {
 }
 
 type BookSide = 'wts' | 'wtb';
+/** Opening sort per side: WTS shows the cheapest offers, WTB the newest requests. */
+const DEFAULT_SORT_BY_SIDE: Record<BookSide, SortMode> = { wts: 'cheapest', wtb: 'newest' };
 
 interface BookSummary {
   wts_count_all_time: number;
@@ -413,7 +415,8 @@ export function WatchPage() {
 
   const [tab, setTab] = useState<'Buy' | 'Sell'>(sideParam === 'wtb' ? 'Buy' : 'Sell');
   const [tablePeriod, setTablePeriod] = useState<TablePeriod>(DEFAULT_TABLE_PERIOD);
-  const [sortMode, setSortMode] = useState<SortMode>('cheapest');
+  // Each side keeps its own sort: WTS opens on the cheapest offers, WTB on the newest requests.
+  const [sortBySide, setSortBySide] = useState<Record<BookSide, SortMode>>(DEFAULT_SORT_BY_SIDE);
   const [selectedLocations, setSelectedLocations] = useState<string[]>([]);
   const [selectedMonths, setSelectedMonths] = useState<number[]>([]);
   const [selectedYears, setSelectedYears] = useState<number[]>([]);
@@ -436,17 +439,23 @@ export function WatchPage() {
 
   const bookKey = wsCodeParam || reference || id;
   const side: BookSide = tab === 'Buy' ? 'wtb' : 'wts';
-  const bookFilters = useMemo(
-    () => ({
+  const sortMode = sortBySide[side];
+  const setSortMode = useCallback(
+    (mode: SortMode) => setSortBySide((prev) => ({ ...prev, [side]: mode })),
+    [side]
+  );
+  const filtersFor = useCallback(
+    (forSide: BookSide) => ({
       range: tablePeriod,
-      sort: sortMode,
+      sort: sortBySide[forSide],
       locations: selectedLocations.join(',') || undefined,
       years: selectedYears.join(',') || undefined,
       months: selectedMonths.join(',') || undefined,
       highlight: highlightIds.join(',') || undefined,
     }),
-    [tablePeriod, sortMode, selectedLocations, selectedYears, selectedMonths, highlightIds]
+    [tablePeriod, sortBySide, selectedLocations, selectedYears, selectedMonths, highlightIds]
   );
+  const bookFilters = useMemo(() => filtersFor(side), [filtersFor, side]);
   // One page of 30 rows per request, filtered and sorted on the server; more load on scroll.
   const bookQuery = useInfiniteQuery({
     queryKey: ['market', 'book-page', bookKey, side, bookFilters],
@@ -470,14 +479,15 @@ export function WatchPage() {
   useEffect(() => {
     if (!bookKey || !firstPage) return;
     const other: BookSide = side === 'wts' ? 'wtb' : 'wts';
+    const otherFilters = filtersFor(other);
     void queryClient.prefetchInfiniteQuery({
-      queryKey: ['market', 'book-page', bookKey, other, bookFilters],
+      queryKey: ['market', 'book-page', bookKey, other, otherFilters],
       initialPageParam: 0,
-      queryFn: ({ pageParam }) => fetchBookPage(bookKey, other, bookFilters, pageParam as number),
+      queryFn: ({ pageParam }) => fetchBookPage(bookKey, other, otherFilters, pageParam as number),
       // Required by newer @tanstack/react-query for prefetchInfiniteQuery.
       getNextPageParam: nextBookOffset,
     });
-  }, [bookKey, side, bookFilters, firstPage, queryClient]);
+  }, [bookKey, side, filtersFor, firstPage, queryClient]);
 
   // Opened from Activity without a side: show the tab that holds the highlighted listing.
   const tabPicked = useRef(false);
