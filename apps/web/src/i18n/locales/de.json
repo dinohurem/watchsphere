@@ -853,6 +853,25 @@
         "cancel": "Abbrechen",
         "addReview": "Bewertung hinzufügen",
         "adding": "Wird hinzugefügt..."
+      },
+      "edit": {
+        "action": "Bearbeiten",
+        "title": "Benutzer bearbeiten",
+        "email": "E-Mail",
+        "phone": "Telefon (WhatsApp)",
+        "role": "Rolle",
+        "roleAdmin": "Admin",
+        "roleDealer": "Händler",
+        "roleCollector": "Sammler (alt)",
+        "ownRole": "Die eigene Rolle kann nicht geändert werden.",
+        "country": "Land",
+        "city": "Stadt",
+        "adminOnly": "Nur für Admins sichtbar",
+        "adminName": "Name",
+        "remarks": "Bemerkungen",
+        "save": "Speichern",
+        "saving": "Speichern...",
+        "failed": "Benutzer konnte nicht aktualisiert werden"
       }
     },
     "chatGroups": {

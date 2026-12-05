@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Search, Check, X, Trash2, UserPlus, Mail, Star, Eye, Edit2, Plus } from 'lucide-react'
+import { Search, Check, X, Trash2, UserPlus, Mail, Star, Eye, Edit2, Plus, MapPin, StickyNote } from 'lucide-react'
+import { useAuthStore } from '@watchsphere/shared/stores'
 import { api } from '@/services/api'
 import { ActionMenu, ActionMenuItem } from '@/components/ui/ActionMenu'
+import { EditUserModal } from '../components/EditUserModal'
 
 interface User {
   id: string
@@ -16,6 +18,12 @@ interface User {
   review_count: number
   created_at: string
   auth_provider?: 'email' | 'google' | 'apple'
+  whatsapp_phone?: string | null
+  country?: string | null
+  city?: string | null
+  // Admin-only (never returned to the user)
+  admin_name?: string | null
+  admin_remarks?: string | null
 }
 
 interface Review {
@@ -144,6 +152,8 @@ export function AdminUsers() {
   const [addReviewRating, setAddReviewRating] = useState(5)
   const [addReviewComment, setAddReviewComment] = useState('')
   const [addingReview, setAddingReview] = useState(false)
+  const [editingUser, setEditingUser] = useState<User | null>(null)
+  const currentUserId = useAuthStore((s) => s.user?.id)
 
   useEffect(() => {
     fetchUsers()
@@ -328,8 +338,9 @@ export function AdminUsers() {
   }
 
   const filteredUsers = users.filter(user => {
-    const matchesSearch = user.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                         user.email.toLowerCase().includes(searchTerm.toLowerCase())
+    const term = searchTerm.toLowerCase()
+    const matchesSearch = [user.name, user.email, user.admin_name, user.whatsapp_phone, user.city, user.country]
+      .some((value) => (value || '').toLowerCase().includes(term))
     const matchesRole = roleFilter === 'all' || user.role === roleFilter
     return matchesSearch && matchesRole
   })
@@ -410,8 +421,22 @@ export function AdminUsers() {
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-medium text-gray-900">{user.name}</span>
                           <AuthProviderBadge provider={user.auth_provider} />
+                          {user.admin_remarks && (
+                            <span title={user.admin_remarks} className="text-amber-600 cursor-help">
+                              <StickyNote className="w-4 h-4" />
+                            </span>
+                          )}
                         </div>
+                        {user.admin_name && (
+                          <div className="text-xs font-medium text-amber-700">{user.admin_name}</div>
+                        )}
                         <div className="text-sm text-gray-500">{user.email}</div>
+                        {(user.city || user.country) && (
+                          <div className="flex items-center gap-1 text-xs text-gray-500">
+                            <MapPin className="w-3 h-3" />
+                            {[user.city, user.country].filter(Boolean).join(', ')}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </td>
@@ -464,6 +489,15 @@ export function AdminUsers() {
                           {reinviting === user.id ? t('admin.users.sending') : t('admin.users.reinvite')}
                         </ActionMenuItem>
                       )}
+                      <ActionMenuItem
+                        onClick={() => {
+                          setEditingUser(user)
+                          setActionMenuOpen(null)
+                        }}
+                        icon={<Edit2 className="w-4 h-4" />}
+                      >
+                        {t('admin.users.edit.action')}
+                      </ActionMenuItem>
                       <ActionMenuItem
                         onClick={() => handleViewReviews(user.id)}
                         icon={<Eye className="w-4 h-4" />}
@@ -568,6 +602,18 @@ export function AdminUsers() {
             </form>
           </div>
         </div>
+      )}
+
+      {editingUser && (
+        <EditUserModal
+          user={editingUser}
+          isSelf={editingUser.id === currentUserId}
+          onClose={() => setEditingUser(null)}
+          onSaved={() => {
+            setEditingUser(null)
+            fetchUsers()
+          }}
+        />
       )}
 
       {/* Reviews Modal */}

@@ -853,6 +853,25 @@
         "cancel": "Cancel",
         "addReview": "Add Review",
         "adding": "Adding..."
+      },
+      "edit": {
+        "action": "Edit",
+        "title": "Edit user",
+        "email": "Email",
+        "phone": "Phone (WhatsApp)",
+        "role": "Role",
+        "roleAdmin": "Admin",
+        "roleDealer": "Dealer",
+        "roleCollector": "Collector (legacy)",
+        "ownRole": "You cannot change your own role.",
+        "country": "Country",
+        "city": "City",
+        "adminOnly": "Only admins see these",
+        "adminName": "Name",
+        "remarks": "Remarks",
+        "save": "Save",
+        "saving": "Saving...",
+        "failed": "Failed to update user"
       }
     },
     "chatGroups": {

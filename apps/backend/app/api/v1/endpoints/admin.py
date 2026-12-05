@@ -1,6 +1,7 @@
-from typing import Any, List
+import re
+from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from datetime import datetime
 import secrets
 import string
@@ -30,9 +31,36 @@ class UserListResponse(BaseModel):
     auth_provider: AuthProvider = AuthProvider.EMAIL
     average_rating: float = 0.0
     review_count: int = 0
+    whatsapp_phone: Optional[str] = None
+    country: Optional[str] = None
+    city: Optional[str] = None
+    # Admin-only fields: only ever returned by these /admin endpoints.
+    admin_name: Optional[str] = None
+    admin_remarks: Optional[str] = None
 
     class Config:
         from_attributes = True
+
+
+def _admin_user_payload(user: User) -> dict:
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "name": user.name,
+        "role": user.role,
+        "verified": user.verified,
+        "approved": user.approved,
+        "is_active": user.is_active,
+        "created_at": user.created_at,
+        "auth_provider": user.auth_provider,
+        "average_rating": user.average_rating,
+        "review_count": user.review_count,
+        "whatsapp_phone": user.whatsapp_phone,
+        "country": user.country,
+        "city": user.city,
+        "admin_name": user.admin_name,
+        "admin_remarks": user.admin_remarks,
+    }
 
 
 class DashboardStats(BaseModel):
@@ -77,22 +105,7 @@ async def list_users(
 
     users = await User.find_all().skip(skip).limit(limit).to_list()
 
-    return [
-        {
-            "id": str(user.id),
-            "email": user.email,
-            "name": user.name,
-            "role": user.role,
-            "verified": user.verified,
-            "approved": user.approved,
-            "is_active": user.is_active,
-            "created_at": user.created_at,
-            "auth_provider": user.auth_provider,
-            "average_rating": user.average_rating,
-            "review_count": user.review_count,
-        }
-        for user in users
-    ]
+    return [_admin_user_payload(user) for user in users]
 
 
 @router.get("/users/{user_id}", response_model=UserListResponse)
@@ -111,19 +124,7 @@ async def get_user(
             detail="User not found"
         )
 
-    return {
-        "id": str(user.id),
-        "email": user.email,
-        "name": user.name,
-        "role": user.role,
-        "verified": user.verified,
-        "approved": user.approved,
-        "is_active": user.is_active,
-        "created_at": user.created_at,
-        "auth_provider": user.auth_provider,
-        "average_rating": user.average_rating,
-        "review_count": user.review_count,
-    }
+    return _admin_user_payload(user)
 
 
 class UserUpdate(BaseModel):
@@ -131,6 +132,24 @@ class UserUpdate(BaseModel):
     approved: bool | None = None
     is_active: bool | None = None
     role: UserRole | None = None
+    # Admin edit dialog. Sending "" (or null) for an optional text field clears it.
+    email: EmailStr | None = None
+    whatsapp_phone: str | None = Field(None, max_length=40)
+    country: str | None = Field(None, max_length=80)
+    city: str | None = Field(None, max_length=80)
+    admin_name: str | None = Field(None, max_length=120)
+    admin_remarks: str | None = Field(None, max_length=2000)
+
+
+# Roles an admin can assign from the edit dialog (collector is legacy: kept as-is
+# until changed, but no longer handed out).
+ASSIGNABLE_ROLES = {UserRole.ADMIN, UserRole.DEALER}
+_TEXT_FIELDS = ("country", "city", "admin_name", "admin_remarks")
+
+
+def _clean(value: Optional[str]) -> Optional[str]:
+    value = (value or "").strip()
+    return value or None
 
 
 @router.patch("/users/{user_id}", response_model=UserListResponse)
@@ -150,6 +169,56 @@ async def update_user(
             detail="User not found"
         )
 
+    sent = user_update.model_dump(exclude_unset=True)
+    changed: list[str] = []
+
+    if "email" in sent:
+        if user_update.email is None:
+            raise HTTPException(status_code=422, detail="Email cannot be empty")
+        email = str(user_update.email).strip()
+        if email.lower() != (user.email or "").lower():
+            clash = await User.find_one(
+                {"email": {"$regex": f"^{re.escape(email)}$", "$options": "i"}, "_id": {"$ne": user.id}}
+            )
+            if clash:
+                raise HTTPException(status_code=409, detail="A user with this email already exists")
+        if email != user.email:
+            user.email = email
+            changed.append("email")
+
+    if "whatsapp_phone" in sent:
+        raw = _clean(user_update.whatsapp_phone)
+        phone = None
+        if raw:
+            from app.services.phone import normalize_phone
+
+            phone = normalize_phone(raw)
+            if not phone:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Enter a valid phone number including the country code",
+                )
+            clash = await User.find_one(User.whatsapp_phone == phone, User.id != user.id)
+            if clash:
+                raise HTTPException(status_code=409, detail="A user with this phone number already exists")
+        if phone != user.whatsapp_phone:
+            user.whatsapp_phone = phone
+            changed.append("whatsapp_phone")
+
+    for field in _TEXT_FIELDS:
+        if field in sent:
+            value = _clean(sent[field])
+            if value != getattr(user, field):
+                setattr(user, field, value)
+                changed.append(field)
+
+    if user_update.role is not None and user_update.role != user.role:
+        if user_update.role not in ASSIGNABLE_ROLES:
+            raise HTTPException(status_code=422, detail="Role must be admin or dealer")
+        if str(user.id) == str(current_admin.id):
+            raise HTTPException(status_code=400, detail="You cannot change your own role")
+        changed.append("role")
+
     # Update fields if provided
     if user_update.verified is not None:
         user.verified = user_update.verified
@@ -164,23 +233,26 @@ async def update_user(
     user.updated_at = datetime.utcnow()
     await user.save()
 
+    if changed:
+        from app.api.v1.endpoints.activity import log_activity
+        from app.models.activity_log import ActivityType, EntityType
+
+        # Field names only: remarks and contact details stay out of the log.
+        await log_activity(
+            ActivityType.ADMIN_ACTION,
+            f"Admin edited user {user.email}: {', '.join(changed)}",
+            user=current_admin,
+            entity_type=EntityType.USER,
+            entity_id=str(user.id),
+            metadata={"fields": changed},
+            platform="admin",
+        )
+
     if newly_approved:
         from app.services.whatsapp_sender import notify_account_approved
         await notify_account_approved(user)
 
-    return {
-        "id": str(user.id),
-        "email": user.email,
-        "name": user.name,
-        "role": user.role,
-        "verified": user.verified,
-        "approved": user.approved,
-        "is_active": user.is_active,
-        "created_at": user.created_at,
-        "auth_provider": user.auth_provider,
-        "average_rating": user.average_rating,
-        "review_count": user.review_count,
-    }
+    return _admin_user_payload(user)
 
 
 @router.delete("/users/{user_id}")
@@ -236,22 +308,7 @@ async def list_pending_users(
         User.role != UserRole.ADMIN
     ).skip(skip).limit(limit).to_list()
 
-    return [
-        {
-            "id": str(user.id),
-            "email": user.email,
-            "name": user.name,
-            "role": user.role,
-            "verified": user.verified,
-            "approved": user.approved,
-            "is_active": user.is_active,
-            "created_at": user.created_at,
-            "auth_provider": user.auth_provider,
-            "average_rating": user.average_rating,
-            "review_count": user.review_count,
-        }
-        for user in users
-    ]
+    return [_admin_user_payload(user) for user in users]
 
 
 @router.post("/users/{user_id}/approve")
