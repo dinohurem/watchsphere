@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 # 24 hottest watches took 3-4.5 s per Market page (Dec 2026, ~230k orders). A card may lag the
 # watch page by the offers of the last COUNT_TTL_SECONDS.
 COUNT_TTL_SECONDS = 300
-COUNT_INDEX = [("ws_code", 1), ("status", 1), ("order_type", 1)]
+# By name: aggregate() rejects a list of fields as hint ("Hint must be a string or an object").
+COUNT_INDEX = "ws_code_1_status_1_order_type_1"
 _count_cache: dict[str, tuple[float, dict]] = {}
 _refreshing: set[str] = set()
 _background: set = set()  # keeps the refresh tasks referenced until they finish
