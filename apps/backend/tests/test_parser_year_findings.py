@@ -201,3 +201,17 @@ async def test_image_pass_marks_the_dates_it_reads(monkeypatch):
     assert matched[0]["Monat/Jahr"] == "06/25" and matched[0]["_date_from_photo"] is True
     assert "_date_from_photo" not in matched[1]
     assert "_date_from_photo" not in svc._rows_to_csv(matched)
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("W4PN0016 $68,500 2026/N12 -15%", (2026, 12)),
+    ("W2sa0009\n2026/n11 -17%", (2026, 11)),
+    ("W2SA0009 W11 hkd 40k", (2026, 11)),
+    ("126710 W10 100k", (2026, 10)),
+    ("126710 n12new 100k", (2026, 12)),
+])
+def test_cartier_w_reference_is_not_a_wood_card_month(line, expected):
+    from app.services import wtb_wts_service as svc
+
+    d = svc._read_line_date(line, 12, 2026)
+    assert (d.year, d.month) == expected

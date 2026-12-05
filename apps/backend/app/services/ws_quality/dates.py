@@ -36,7 +36,8 @@ _N_YEAR_RE = re.compile(r"(?<![a-z0-9])([nw])\s?(0?[1-9]|1[0-2])\s?(?:[/.]\s?(" 
 _YEAR_N_RE = re.compile(r"(?<![0-9])(" + _YEAR4 + r")\s?([nw])\s?(0?[1-9]|1[0-2])(?![0-9])")
 # 10N, 10n (month before the N); N10 / /N11/ (N before the month)
 _MONTH_N_RE = re.compile(r"(?<![a-z0-9/.\-])(0?[1-9]|1[0-2])([nw])(?![a-z0-9])")
-_N_ONLY_RE = re.compile(r"(?<![a-z0-9])([nw])(0?[1-9]|1[0-2])(?![0-9])")
+# not a Cartier-style reference: W2SA0009, W4PN0016 (letters then digits right after the "month")
+_N_ONLY_RE = re.compile(r"(?<![a-z0-9])([nw])(0?[1-9]|1[0-2])(?![0-9])(?![a-z]{1,4}\d{3})")
 # 2026-9, 2026/09, 2025.2, 2024.12 (year first)
 _YEAR_FIRST_RE = re.compile(r"(?<![0-9a-z/.\-])(" + _YEAR4 + r")[/\-.](0?[1-9]|1[0-2])(?![0-9]|\s?(?:links?|%|pcs|x\b))"
                             + _NOT_PRICE)
