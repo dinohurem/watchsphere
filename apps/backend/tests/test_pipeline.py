@@ -231,7 +231,8 @@ async def test_route_rows_sends_each_bucket_to_the_right_place(route_db, monkeyp
     review_row = dict(_row(phone="+4915112345678", price="13.199 EUR"))
     review_row["WS-Code"] = ""
     buckets = {
-        "matched": [with_meta(_row(), "WTS 126610LN 105k"), with_meta(_row(phone=""), "no phone")],
+        "matched": [{**with_meta(_row(), "WTS 126610LN 105k"), "_date_from_photo": True},
+                    with_meta(_row(phone=""), "no phone")],
         "needs_review": [
             with_meta(review_row, "126334 blue jub 13.199€", [{"ws_code": "126334 Blue Jub"}]),
             with_meta(review_row, "maybe 126334??", [{"ws_code": "126334 Blue Jub"}]),
@@ -247,6 +248,9 @@ async def test_route_rows_sends_each_bucket_to_the_right_place(route_db, monkeyp
     assert len(stats["new_order_ids"]) == 2
     ai_order = await Order.find_one({"match_method": "ai"})
     assert ai_order.ws_code == "126334 Blue Jub" and ai_order.ai_reason
+    # the warranty date read off the photo is recorded on the offer (parser audit, Dec 2026)
+    assert (await Order.find_one({"source_text": "WTS 126610LN 105k"})).date_from_photo is True
+    assert ai_order.date_from_photo is False
     ai_item = await PipelineItem.find_one({"kind": ReviewKind.AI_DECISION.value})
     assert ai_item.order_id == str(ai_order.id)
     assert await PipelineItem.find({"kind": ReviewKind.UNSURE.value}).count() == 2

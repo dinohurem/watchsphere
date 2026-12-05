@@ -24,29 +24,39 @@ _MONTH_NAME = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|ju
 
 _YEAR4 = r"20[0-2]\d"
 _YSUF = r"(?:y|yr|yrs|year|years|yaer)?"
+# What follows a 2-digit "year" that is really a price or a discount: "N6/84k N5" is two offers,
+# not June 1984; "N9 -15%" is a discount, not 2015.
+_NOT_PRICE = r"(?!\s?(?:[km](?![a-z])|%))"
 
-# N-month with a year: n12/22y, N9/26, n5/2026, w10/2026, N10-26
-_N_YEAR_RE = re.compile(r"(?<![a-z0-9])([nw])\s?(0?[1-9]|1[0-2])\s?[/.\-]\s?(" + _YEAR4 + r"|\d{2})(?!\d)")
+# N-month with a year: n12/22y, N9/26, n5/2026, w10/2026, N10-26. After a hyphen only a card year of
+# this decade counts: "N8-10" is a range of months, not August 2010.
+_N_YEAR_RE = re.compile(r"(?<![a-z0-9])([nw])\s?(0?[1-9]|1[0-2])\s?(?:[/.]\s?(" + _YEAR4 + r"|\d{2})|-\s?("
+                        + _YEAR4 + r"|2\d))(?!\d)" + _NOT_PRICE)
 # year glued in front of the N-month: 2025N12, 2025 n12
 _YEAR_N_RE = re.compile(r"(?<![0-9])(" + _YEAR4 + r")\s?([nw])\s?(0?[1-9]|1[0-2])(?![0-9])")
 # 10N, 10n (month before the N); N10 / /N11/ (N before the month)
 _MONTH_N_RE = re.compile(r"(?<![a-z0-9/.\-])(0?[1-9]|1[0-2])([nw])(?![a-z0-9])")
 _N_ONLY_RE = re.compile(r"(?<![a-z0-9])([nw])(0?[1-9]|1[0-2])(?![0-9])")
-# 2026-9, 2026/09 (year first)
-_YEAR_FIRST_RE = re.compile(r"(?<![0-9a-z/.\-])(" + _YEAR4 + r")[/\-](0?[1-9]|1[0-2])(?![0-9]|\s?(?:links?|%|pcs|x\b))")
+# 2026-9, 2026/09, 2025.2, 2024.12 (year first)
+_YEAR_FIRST_RE = re.compile(r"(?<![0-9a-z/.\-])(" + _YEAR4 + r")[/\-.](0?[1-9]|1[0-2])(?![0-9]|\s?(?:links?|%|pcs|x\b))"
+                            + _NOT_PRICE)
 # Nov-2026, Nov2026, November 26
-_MONTH_NAME_RE = re.compile(r"(?<![a-z])(" + _MONTH_NAME + r")[\s.\-/]*(" + _YEAR4 + r"|\d{2})(?![0-9])")
+_MONTH_NAME_RE = re.compile(r"(?<![a-z])(" + _MONTH_NAME + r")[\s.\-/]*(" + _YEAR4 + r"|\d{2})(?![0-9])" + _NOT_PRICE)
 # 11/2026, 11.2026, 11-2026 (4-digit year)
 _MM_YYYY_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])\s?[/.\-]\s?(" + _YEAR4 + r")(?![0-9])")
 # 12/25y, 06/23y, 09/25 (2-digit year; "y" suffix makes it certain)
 _MM_YY_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])\s?/\s?(\d{2})(?:y|yr|year|new|nos|used|fs|fullset)?(?![0-9a-z])")
 # 09-26, 07-26 (hyphen: only a plausible card year, so that "5-10" or "12-14" stay what they are)
 _MM_YY_DASH_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])-(2[2-7])(?:y|yr|year|new|nos|used|fs)?(?![0-9a-z\-])")
-# written years: 2013used, 2021New, 50TH2022, 2022yaer, 2021yr, 2026Y
-_YEAR4_RE = re.compile(r"(?<![0-9])(" + _YEAR4 + r")(?![0-9])")
+# written years: 2013used, 2021New, 50TH2022, 2022yaer, 2021yr, 2026Y. Not the digits of a TAG Heuer
+# style reference: "CAZ2012.BA0876 26y" is from 2026.
+_YEAR4_RE = re.compile(r"(?<![0-9])(" + _YEAR4 + r")(?![0-9])(?!\.[a-z]{2}\d)")
+# vintage years: "3970EJ 1996", "1994y", "1992 full set" (not glued to a word: "w1990" is no year)
+_YEAR19_RE = re.compile(r"(?<![0-9a-z])(19[6-9]\d)(?=(?:y|yr|yrs|year|years)(?![a-z])|[^0-9a-z]|$)")
 # 22Y, 25y, Di25y, 21yr; the digits must not belong to a longer number or a date
 # "50th/22y": a slash after a word is fine; "12/22y" (after a digit) is a month/year date
-_YEAR2_Y_RE = re.compile(r"(?<![0-9.\-])(?<![0-9]/)(\d{2})\s?(?:y|yr|yrs|yaer|year)(?![a-z])")
+# "12-year card" is the card year too
+_YEAR2_Y_RE = re.compile(r"(?<![0-9.\-])(?<![0-9]/)(\d{2})\s?-?(?:y|yr|yrs|yaer|year)(?![a-z])")
 # "warranty till 2028 Nov", "valid until 11/2028", "exp 2027": the end of a warranty, not the card date
 _UNTIL_DATE_RE = re.compile(
     r"\b(?:till|until|untill|valid\s+(?:to|till|until)|expires?|expiry|exp\.?)\s*[:.]?\s*"
@@ -89,12 +99,13 @@ def _yr(raw: str) -> int:
 
 
 def _written_year(low: str) -> Optional[int]:
-    m = _YEAR4_RE.search(low)
+    m = _YEAR4_RE.search(low) or _YEAR19_RE.search(low)
     if m:
         return int(m.group(1))
     for m in _YEAR2_Y_RE.finditer(low):
         yy = int(m.group(1))
-        if 10 <= yy <= 35:
+        # "07y" is 2007 ("15300st white 07y"), "25y" is 2025
+        if yy <= 35:
             return 2000 + yy
     return None
 
@@ -111,7 +122,7 @@ def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
         month, kind, comp_year = m_month, k, year
 
     for rx, build in (
-        (_N_YEAR_RE, lambda m: (int(m.group(2)), m.group(1), _yr(m.group(3)))),
+        (_N_YEAR_RE, lambda m: (int(m.group(2)), m.group(1), _yr(m.group(3) or m.group(4)))),
         (_YEAR_N_RE, lambda m: (int(m.group(3)), m.group(2), int(m.group(1)))),
         (_YEAR_FIRST_RE, lambda m: (int(m.group(2)), "d", int(m.group(1)))),
         (_MONTH_NAME_RE, lambda m: (_MONTHS[m.group(1)[:4] if m.group(1).startswith("sept") else m.group(1)[:3]], "d",

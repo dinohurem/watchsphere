@@ -53,7 +53,19 @@ _YEAR4 = re.compile(r"(?<![A-Za-z0-9$€£¥])(?<!\d[.,])((?:19|20)\d{2})(?![\d]
                     # "nos2023", "new2024": the condition glued to the year
                     r"|(?:(?<=[nN][oO][sS])|(?<=[nN][eE][wW]))((?:19|20)\d{2})(?!\d)")
 _DEDUCT = re.compile(r"(?<![\w.,/])-\s*(\d{1,2}(?:\.\d)?)(?![\d.,%/])|(?<![\d.,])(\d{1,2}(?:\.\d)?)\s*(links?\b|off\b)", re.I)
-_YEAR2_Y = re.compile(r"(?<![\d.,])(\d{2})\s*[yY](?![a-zA-Z])")
+# "22y", "25 Year Warranty Card", "12-year card": a card year in two digits. Not "for 24 years": a
+# duration as often as a year, so the parser leaves it alone and the audit does not demand it.
+_YEAR2_Y = re.compile(r"(?<![\d.,])(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS]?)?)(?![a-zA-Z])")
+# "2025.2", "2024.12": year and month with a dot (not "2025.5k", a price)
+_YEAR_DOT_MONTH = re.compile(r"(?<![\d.,])((?:19|20)\d{2})\.(1[0-2]|0?[1-9])(?!\d)(?!\s*[kKmM](?![a-zA-Z]))")
+# "Sep-25", "Aug 2025"
+_MONTH_NAME_YEAR = re.compile(
+    r"(?<![A-Za-z])(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\s.\-/]*(\d{4}|\d{2})(?!\d)", re.I)
+# The offer's year anywhere in the line, also glued to words or dates ("Used2019", "y2025", "n2025",
+# "03.2025", "2025.7", ",2025 new"), but not a thousands group ("1,2025,000"), a price ("2025k") or the
+# digits of a TAG Heuer reference ("CAZ2012.BA0876"). Only used to accept the parser's year, never to
+# demand one.
+_ANY_YEAR4 = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)(?![.,]\d{3}(?!\d))(?!\.[A-Za-z]{2}\d)(?!\s?[kKmM](?![a-zA-Z]))")
 _YEAR_APOS = re.compile(r"['’](\d{2})(?!\d)")
 # the year part must not be a price: "N6 / 84k N5" is two offers, not June 1984
 _MONTH_YEAR = re.compile(r"(?<![\w/.,])(?:[nNwW]\s*)?(1[0-2]|0?[1-9])\s*/\s*(\d{4}|\d{2})(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
@@ -122,7 +134,17 @@ def written_years(line: str) -> set[int]:
     for m in _MONTH_YEAR.finditer(line or ""):
         y = m.group(2)
         years.add(int(y) if len(y) == 4 else expand_year(int(y)))
+    for m in _YEAR_DOT_MONTH.finditer(line or ""):
+        years.add(int(m.group(1)))
+    for m in _MONTH_NAME_YEAR.finditer(line or ""):
+        y = m.group(1)
+        years.add(int(y) if len(y) == 4 else expand_year(int(y)))
     return {y for y in years if 1960 <= y <= 2035}
+
+
+def year_anywhere(year: int, text: str) -> bool:
+    """The offer's year stands somewhere in the text, in any spelling (see _ANY_YEAR4)."""
+    return any(int(m.group(1)) == year for m in _ANY_YEAR4.finditer(text or ""))
 
 
 def has_n_month(line: str) -> bool:
@@ -300,6 +322,9 @@ def check_year(order: dict, text: str, lines: list[str]) -> list[dict]:
     multi = len([ln for ln in lines if ln.strip()]) > 1
     year = order.get("year")
     if year:
+        # written in another spelling the strict readers skip ("Used2019", "y2025", "03.2025")
+        if year_anywhere(year, text):
+            return []
         if multi:
             idx = own_lines(order, lines)
             if not idx:
@@ -319,6 +344,9 @@ def check_year(order: dict, text: str, lines: list[str]) -> list[dict]:
                 return []
             return [_finding("YEAR_NOT_IN_LINE", order,
                              f"offer year {year}, the line says {sorted(found)}", _best_line(order, lines))]
+        # no year in the text: the generator read the warranty card on the dealer's photo
+        if order.get("date_from_photo"):
+            return []
         # no explicit year: N-month (new in month X) or a brand-new piece means this/last year
         ref = _ref_year(order)
         if has_n_month(text) and year in (ref, ref - 1):
@@ -341,8 +369,10 @@ def check_year(order: dict, text: str, lines: list[str]) -> list[dict]:
         if price and _close(float(y), price, 0.0001):
             continue
         years.add(y)
-    years = {y for y in years if 1990 <= y <= 2035}
+    years = {y for y in years if 1960 <= y <= 2035}
     years |= {y for y in written_years(target) if y not in years and _YEAR2_Y.search(target)}
+    # a card date in the future ("6007A 2027 NEW", "28y") is dropped by the generator on purpose
+    years = {y for y in years if y <= _ref_year(order)}
     if years:
         return [_finding("YEAR_MISSING", order, f"the line says {sorted(years)}, the offer has no year", target.strip())]
     return []
@@ -525,7 +555,7 @@ def summarise(findings: list[dict], per_code: int = EXAMPLES_PER_CODE) -> tuple[
 _FIELDS = {
     "order_type": 1, "ws_code": 1, "reference": 1, "aliases": 1, "whatsapp_phone": 1, "source_text": 1,
     "price": 1, "currency": 1, "year": 1, "watch_month": 1, "year_raw": 1, "condition": 1, "remarks": 1,
-    "created_at": 1, "updated_at": 1, "last_seen_at": 1,
+    "created_at": 1, "updated_at": 1, "last_seen_at": 1, "date_from_photo": 1,
 }
 
 
