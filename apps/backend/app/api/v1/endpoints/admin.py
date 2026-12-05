@@ -108,6 +108,25 @@ async def list_users(
     return [_admin_user_payload(user) for user in users]
 
 
+# Declared before /users/{user_id}: FastAPI matches routes in order, so otherwise
+# "pending" would be read as a user id.
+@router.get("/users/pending", response_model=List[UserListResponse])
+async def list_pending_users(
+    current_admin: User = Depends(get_current_admin_user),
+    skip: int = 0,
+    limit: int = 100,
+) -> Any:
+    """List all users pending approval (Admin only)"""
+
+    # Find users who are not approved and not admins
+    users = await User.find(
+        User.approved == False,
+        User.role != UserRole.ADMIN
+    ).skip(skip).limit(limit).to_list()
+
+    return [_admin_user_payload(user) for user in users]
+
+
 @router.get("/users/{user_id}", response_model=UserListResponse)
 async def get_user(
     user_id: str,
@@ -292,23 +311,6 @@ async def delete_user(
     await user.delete()
 
     return {"message": "User deleted successfully"}
-
-
-@router.get("/users/pending", response_model=List[UserListResponse])
-async def list_pending_users(
-    current_admin: User = Depends(get_current_admin_user),
-    skip: int = 0,
-    limit: int = 100,
-) -> Any:
-    """List all users pending approval (Admin only)"""
-
-    # Find users who are not approved and not admins
-    users = await User.find(
-        User.approved == False,
-        User.role != UserRole.ADMIN
-    ).skip(skip).limit(limit).to_list()
-
-    return [_admin_user_payload(user) for user in users]
 
 
 @router.post("/users/{user_id}/approve")
