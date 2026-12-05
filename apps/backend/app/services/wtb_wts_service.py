@@ -2259,7 +2259,8 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
 _PRICE_SPAN_RE = re.compile(
     r'(?:hk\$|us\$|s\$|\$|€|£|¥|(?<![a-z])(?:hkd|usdt|usd|eur|gbp|chf|aed|sgd|cny|rmb|jpy)(?![a-z]))'
     r'[ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmMwW](?![a-z]))?'
-    r'|(?<![A-Za-z0-9/\-.])\d[\d,.]*[ \t]?[kKmM]?[ \t]*(?:hkd|usdt|usd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy|€|£|¥|\$)(?![a-z])(?![ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmM])?(?:u|usdt|usd)?(?![A-Za-z0-9]))'
+    # "2025 $788000hkd": a currency with its own amount right behind it does not belong to the number before
+    r'|(?<![A-Za-z0-9/\-.])\d[\d,.]*[ \t]?[kKmM]?[ \t]*(?:hkd|usdt|usd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy|€|£|¥|\$)(?![a-z])(?![ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmM])?(?:u|usdt|usd|hkd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy)?(?![A-Za-z0-9]))'
     r'|(?<![A-Za-z0-9/\-.])\d+(?:[.,]\d+)?[ \t]?[kKmM](?![a-z0-9])',
     re.IGNORECASE,
 )
@@ -3659,6 +3660,14 @@ def _read_line_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> Dat
             return g
         if re.fullmatch(r"20[0-2]\d[ \t]*[a-z]{3,4}", g, re.I) and re.match(r"[ \t]*[$€£]?[ \t]*\d", after):
             return g
+        # "Black Leather 2020, HKD Good Condition 263000": a year, then a currency label without an amount
+        yc = re.fullmatch(r"((?:19[6-9]|20[0-2])\d),[ \t]*[a-z]{3,4}", g, re.I)
+        if yc and not re.match(r"[ \t]*[$€£]?[ \t]*\d", after):
+            return yc.group(1) + " " * (len(g) - 4)
+        # "$$483,000,2022y": the year glued to the price by a comma (a 4-digit group is no thousands group)
+        gy = re.search(r"(?<=\d{3})[,.]((?:19[6-9]|20[0-2])\d)$", g)
+        if gy and not after[:1].isdigit():
+            return " " * (gy.start() + 1) + gy.group(1)
         # "$121000 W10": the W is a wood-card month, not ten thousand
         if re.search(r"[ \t]?[wW]$", g) and after[:1].isdigit():
             return " " * len(re.sub(r"[ \t]?[wW]$", "", g)) + g[len(re.sub(r"[ \t]?[wW]$", "", g)):]
@@ -4546,6 +4555,7 @@ async def _image_analysis_pass(
         })
         if not new_row.get("Monat/Jahr") and result.get("card_month_year"):
             new_row["Monat/Jahr"] = result["card_month_year"]
+            new_row["_date_from_photo"] = True
         matched_via_image_rows.append(new_row)
         resolved_indices.append(idx)
 
@@ -4558,6 +4568,7 @@ async def _image_analysis_pass(
         if not result:
             continue
         matched_rows[idx]["Monat/Jahr"] = result["month_year"]
+        matched_rows[idx]["_date_from_photo"] = True
         enriched += 1
 
     logger.info(f"image analysis: {len(matched_via_image_rows)} variants resolved, "

@@ -91,6 +91,8 @@ class Order(Document):
     # Extended watch details (for sell listings)
     year: Optional[int] = None
     watch_month: Optional[int] = None  # Month from "Monat/Jahr" CSV field
+    # The month/year was read off the warranty card in the dealer's photo, not from the text
+    date_from_photo: bool = False
     size: Optional[str] = None
     movement: Optional[str] = None
     case_material: Optional[str] = None

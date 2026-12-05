@@ -677,6 +677,21 @@ Used when `extract_month_year_from_text` fails. Looks for:
   - NOT preceded by N (month code), / or - (date separator)
   - Range: 10-35 (2010-2035)
 
+### 7.2a Line dates in the generator (`ws_quality/dates.read_date`, Dec 2026 audit)
+
+The generator reads every listing's date with `read_date` after masking prices (`_read_line_date`).
+Rules added after the parser audit of 4-5 Dec 2026:
+- A two-digit "year" followed by `k`/`m` or `%` is a price or a discount: `N6/84k N5` is June of this
+  year (not 1984), `N9 -15%` is September (not 2015). After a hyphen only `2x` is a card year: `N8-10`
+  is a range of months, not August 2010.
+- `2025.2`, `2024.12` are year + month (`02/25`, `12/24`), like `2025-8` and `2025/09`.
+- `05y`-`09y` and `12-year card` are card years (2005-2009, 2012); `for 24 years` is not read.
+- Vintage years `1960`-`1999` (`3970EJ 1996`, `1994y`) are read when not glued to a word.
+- The digits of a TAG Heuer style reference are no year: `CAZ2012.BA0876 26y` is 2026.
+- Price masking keeps the year in `2025 $788000hkd`, `$$483,000,2022y` and `2020, HKD ... 263000`.
+- A date read off the warranty card in the photo (image pass) sets `date_from_photo` on the offer,
+  so the audit does not report it as a year that is not in the text.
+
 ### 7.3 Normalization (`normalize_month_year`)
 
 Converts extracted date strings into canonical format.
