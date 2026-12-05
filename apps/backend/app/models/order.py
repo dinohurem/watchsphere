@@ -188,6 +188,9 @@ class Order(Document):
             [("ws_code", 1), ("status", 1)],
             [("status", 1), ("order_type", 1), ("price", 1)],
             [("ws_code", 1), ("order_type", 1), ("created_at", -1)],
+            # Covers the WTS/WTB counts of the Market cards and the watch page (index only:
+            # 917 ms -> ~75 ms on the server for 40 cards, Dec 2026).
+            [("ws_code", 1), ("status", 1), ("order_type", 1)],
             "whatsapp_phone",
         ]
 

@@ -348,6 +348,24 @@ from starlette.applications import Starlette
 # FastAPI handles everything else including /ws for native WebSocket
 async def startup():
     await connect_to_mongo()
+    from app.core.config import settings as _settings
+    role = (_settings.PROCESS_ROLE or "all").strip().lower()
+    logger.info("Startup: process role %s", role)
+    if role != "worker":
+        # API: fill the market caches now instead of on the first visitor's request.
+        try:
+            import asyncio as _asyncio
+            from app.services.market_warmup import warm_market_caches
+            _asyncio.create_task(warm_market_caches())
+        except Exception as e:
+            logger.warning(f"Startup: market warm-up not scheduled: {e}")
+    if role == "api":
+        # Every background job (pipeline, expiry, audits, cleanups) runs in the worker service.
+        return
+    await _start_background_jobs()
+
+
+async def _start_background_jobs():
     # First and on its own: deletes only, so it also runs while Atlas blocks writes
     # over quota, and the space it frees is what lets the other writes succeed.
     try:
@@ -377,8 +395,10 @@ async def startup():
     # and start the worker for anything still waiting.
     try:
         import asyncio as _asyncio
-        from app.services.pipeline import recover_interrupted_uploads
+        from app.services.pipeline import queue_poll_loop, recover_interrupted_uploads
         _asyncio.create_task(recover_interrupted_uploads())
+        # Uploads queued by the API-only process (PROCESS_ROLE=api) are picked up from MongoDB.
+        _asyncio.create_task(queue_poll_loop())
     except Exception as e:
         logger.warning(f"Startup: pipeline recovery not scheduled: {e}")
     # Pipeline files out of MongoDB (Firebase Storage) and a cleanup every few hours, so the

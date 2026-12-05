@@ -705,25 +705,37 @@ async def _book_summary(ws_code: str, watch: Optional[Watch]) -> dict:
     sell_sort = [("usd_price", 1), ("price", 1)]
     buy_sort = [("usd_price", -1), ("price", -1)]
     active = {"ws_code": ws_code, "status": OrderStatus.ACTIVE.value}
-    best_sell = await Order.find({**active, "order_type": OrderType.SELL.value}).sort(sell_sort).limit(10).to_list()
-    best_buy = await Order.find({**active, "order_type": OrderType.BUY.value}).sort(buy_sort).limit(10).to_list()
-    lowest_ask_eur, highest_bid_eur, spread_eur = await _summary_in_eur(best_sell, best_buy)
-    wts = await Order.find({**active, "order_type": OrderType.SELL.value}).count()
-    wtb = await Order.find({**active, "order_type": OrderType.BUY.value}).count()
-    if watch and watch.ws_code:
+    sell_q = {**active, "order_type": OrderType.SELL.value}
+    buy_q = {**active, "order_type": OrderType.BUY.value}
+
+    async def all_time() -> Optional[dict]:
+        if not (watch and watch.ws_code):
+            return None
         try:
             from app.services.market_cards import stats_for
 
-            st = (await stats_for([watch.ws_code])).get(watch.ws_code) or {}
-            wts = int(st.get("wts_count", wts) or 0)
-            wtb = int(st.get("wtb_count", wtb) or 0)
+            return (await stats_for([watch.ws_code])).get(watch.ws_code) or {}
         except Exception as e:
             logger.warning("order book page: all-time counts fell back to totals: %s", e)
-    countries = await Order.get_motor_collection().aggregate([
-        {"$match": {"ws_code": ws_code, "status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value]}}},
-        {"$group": {"_id": {"$toUpper": {"$ifNull": ["$country_code", "US"]}},
-                    "name": {"$first": "$country_name"}}},
-    ]).to_list(length=None)
+            return None
+
+    # Independent queries, run at the same time (one after another they took 225-310 ms).
+    best_sell, best_buy, wts, wtb, st, countries = await asyncio.gather(
+        Order.find(sell_q).sort(sell_sort).limit(10).to_list(),
+        Order.find(buy_q).sort(buy_sort).limit(10).to_list(),
+        Order.find(sell_q).count(),
+        Order.find(buy_q).count(),
+        all_time(),
+        Order.get_motor_collection().aggregate([
+            {"$match": {"ws_code": ws_code, "status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value]}}},
+            {"$group": {"_id": {"$toUpper": {"$ifNull": ["$country_code", "US"]}},
+                        "name": {"$first": "$country_name"}}},
+        ]).to_list(length=None),
+    )
+    lowest_ask_eur, highest_bid_eur, spread_eur = await _summary_in_eur(best_sell, best_buy)
+    if st is not None:
+        wts = int(st.get("wts_count", wts) or 0)
+        wtb = int(st.get("wtb_count", wtb) or 0)
     return {
         "brand": watch.brand if watch else "",
         "model": watch.model if watch else "",
@@ -741,6 +753,40 @@ async def _book_summary(ws_code: str, watch: Optional[Watch]) -> dict:
             key=lambda c: c["name"],
         ),
     }
+
+
+# The summary is the same for both sides and every page: the app asks for WTS and WTB at once,
+# and the web prefetches the other side. Kept briefly and shared by requests in flight.
+BOOK_SUMMARY_TTL_SECONDS = 45
+_summary_cache: dict[str, tuple[float, dict]] = {}
+_summary_inflight: dict[str, asyncio.Task] = {}
+
+
+def clear_book_summary_cache() -> None:
+    _summary_cache.clear()
+    _summary_inflight.clear()
+
+
+async def _cached_book_summary(ws_code: str, watch: Optional[Watch]) -> dict:
+    import time
+
+    hit = _summary_cache.get(ws_code)
+    if hit and hit[0] > time.monotonic():
+        return hit[1]
+    task = _summary_inflight.get(ws_code)
+    if task is None or task.done():
+        task = asyncio.ensure_future(_book_summary(ws_code, watch))
+        _summary_inflight[ws_code] = task
+    try:
+        summary = await asyncio.shield(task)
+    finally:
+        if task.done():
+            _summary_inflight.pop(ws_code, None)
+    _summary_cache[ws_code] = (time.monotonic() + BOOK_SUMMARY_TTL_SECONDS, summary)
+    if len(_summary_cache) > 2000:  # bounded: drop the oldest half
+        for k in sorted(_summary_cache, key=lambda k: _summary_cache[k][0])[:1000]:
+            _summary_cache.pop(k, None)
+    return summary
 
 
 async def _find_book_watch(code: str) -> Optional[Watch]:
@@ -793,6 +839,9 @@ async def get_order_book_page(
     watch = await _find_book_watch(reference)
     ws_code = watch.ws_code if watch and watch.ws_code else reference
     order_type = OrderType.SELL.value if side == "wts" else OrderType.BUY.value
+    # The numbers around the table load while the rows are read.
+    summary_task = asyncio.ensure_future(_cached_book_summary(ws_code, watch)) \
+        if offset == 0 or (context and highlight_ids) else None
 
     expired: dict = {"status": OrderStatus.EXPIRED.value, "superseded_by": None}
     if days is not None:
@@ -832,14 +881,14 @@ async def get_order_book_page(
 
     highlight_side = None
     summary = None
-    if offset == 0 or (context and highlight_index is not None):
+    if summary_task is not None:
         if highlight_ids:
             valid_ids = [PydanticObjectId(h) for h in highlight_ids if PydanticObjectId.is_valid(h)]
             marked = await Order.get_motor_collection().find_one(
                 {"_id": {"$in": valid_ids}}, {"order_type": 1})
             if marked:
                 highlight_side = "wtb" if marked.get("order_type") == OrderType.BUY.value else "wts"
-        summary = await _book_summary(ws_code, watch)
+        summary = await summary_task
 
     end = offset + len(page_ids)
     return OrderBookPage(

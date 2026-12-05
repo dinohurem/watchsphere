@@ -263,18 +263,43 @@ async def market_cards(
             .skip(offset).limit(limit).to_list()
         return {"items": await cards_for_watches(docs), "total": total}
 
-    q = _catalog_query(brand, collection, model, reference)
-    # Rank on the few fields the order needs; full documents only for the page (a brand has
-    # ~1,700 watches: loading them all took 1.5-5 s for 24 cards).
-    rows = await Watch.get_motor_collection().find(
-        q, {"ws_code": 1, "order_count": 1, "brand": 1}).to_list(length=None)
+    # The ranked id list of a brand (and its collection / model / reference filter) is kept like
+    # the signal rankings: building it reads ~1,700 watches and their ranking on every request.
+    ordered = await _cached_ranking(("brand-list", brand.lower(), (collection or "").lower(),
+                                     (model or "").lower(), (reference or "").lower()),
+                                    lambda: _brand_ranked_ids(brand, collection, model, reference))
+    page_ids = ordered[offset:offset + limit]
+    by_id = {w.id: w for w in await Watch.find(In(Watch.id, page_ids)).to_list()}
+    page = [by_id[i] for i in page_ids if i in by_id]
+    return {"items": await cards_for_watches(page), "total": len(ordered)}
+
+
+def _exact_catalog_query(brand: str, collection: Optional[str], model: Optional[str],
+                         reference: Optional[str]) -> dict:
+    """Like _catalog_query with exact names (tabs and facets send the stored spelling), so the
+    brand index is used instead of a case-insensitive scan of every active watch."""
+    q: dict = {"status": WatchStatus.ACTIVE.value, "ws_code": {"$nin": [None, ""]}, "brand": brand}
+    if collection:
+        q["collection"] = collection
+    if model:
+        q["model"] = model
+    if reference:
+        q["$or"] = [{"reference": reference}, {"ws_code": reference}]
+    return q
+
+
+async def _brand_ranked_ids(brand: str, collection: Optional[str], model: Optional[str],
+                            reference: Optional[str]) -> list:
+    """Watch ids of a brand filter: top movers first, then by listing volume."""
+    fields = {"ws_code": 1, "order_count": 1, "brand": 1}
+    coll = Watch.get_motor_collection()
+    rows = await coll.find(_exact_catalog_query(brand, collection, model, reference), fields).to_list(length=None)
+    if not rows:  # another spelling ("rolex"): the case-insensitive match
+        rows = await coll.find(_catalog_query(brand, collection, model, reference), fields).to_list(length=None)
     rank_brand = rows[0].get("brand") if rows else brand
     ranked = await _cached_ranking(("brand", rank_brand),
                                    lambda: _signal_codes("top_movers", rank_brand, None))
-    page_ids = [r["_id"] for r in _rank_rows(rows, ranked)[offset:offset + limit]]
-    by_id = {w.id: w for w in await Watch.find(In(Watch.id, page_ids)).to_list()}
-    page = [by_id[i] for i in page_ids if i in by_id]
-    return {"items": await cards_for_watches(page), "total": len(rows)}
+    return [r["_id"] for r in _rank_rows(rows, ranked)]
 
 
 # The tab order counts every active order (2-10 s); it changes slowly, so it is kept a while.
