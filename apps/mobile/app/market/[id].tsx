@@ -509,6 +509,8 @@ interface OrderBookItem {
 }
 
 type BookSide = 'wts' | 'wtb';
+/** Opening sort per side: WTS shows the cheapest offers, WTB the newest requests. */
+const DEFAULT_SORT_BY_SIDE: Record<BookSide, SortMode> = { wts: 'cheapest', wtb: 'newest' };
 
 /** Paging state of one side of the order book (GET /orders/book-page). */
 interface BookPageMeta {
@@ -649,7 +651,14 @@ export default function WatchDetailsScreen() {
   // Detail redesign (spec v3, section 1): period / sort / currency chips, trend + retail chips
   const { currency, setCurrency, rates } = useCurrency();
   const [tablePeriod, setTablePeriod] = useState<TablePeriod>(DEFAULT_TABLE_PERIOD);
-  const [sortMode, setSortMode] = useState<SortMode>('cheapest');
+  // Each side keeps its own sort: WTS opens on the cheapest offers, WTB on the newest requests.
+  const [sortBySide, setSortBySide] = useState<Record<BookSide, SortMode>>(DEFAULT_SORT_BY_SIDE);
+  const activeSide: BookSide = selectedTab === 'Buy' ? 'wtb' : 'wts';
+  const sortMode = sortBySide[activeSide];
+  const setSortMode = useCallback(
+    (mode: SortMode) => setSortBySide((prev) => ({ ...prev, [activeSide]: mode })),
+    [activeSide]
+  );
   // Rows come in pages of 30 (GET /orders/book-page); the next page loads near the end of the
   // table, so opening a watch never downloads or mounts its whole order book.
   const loadMoreRef = useRef<() => void>(() => {});
@@ -867,7 +876,7 @@ export default function WatchDetailsScreen() {
       return;
     }
     loadOrderBook();
-  }, [tablePeriod, sortMode, selectedLocations, selectedYears, selectedMonths]);
+  }, [tablePeriod, sortBySide, selectedLocations, selectedYears, selectedMonths]);
 
   // Initial load. The price history only feeds the v2 market chart, so it is not fetched (365
   // days of points) when that section is hidden.
@@ -1194,7 +1203,7 @@ export default function WatchDetailsScreen() {
     offset,
     limit: ROW_PAGE,
     range: tablePeriod,
-    sort: sortMode,
+    sort: sortBySide[side],
     locations: selectedLocations.join(',') || undefined,
     years: selectedYears.join(',') || undefined,
     months: selectedMonths.join(',') || undefined,
