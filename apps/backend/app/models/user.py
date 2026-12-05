@@ -40,6 +40,15 @@ class User(Document):
     whatsapp_phone: Optional[str] = None  # WhatsApp phone number
     telegram_username: Optional[str] = None  # Telegram @username
 
+    # Location, set by an admin.
+    country: Optional[str] = None
+    city: Optional[str] = None
+
+    # Admin-only notes. Returned by the /admin/users endpoints only, never to the user
+    # themselves or to other users.
+    admin_name: Optional[str] = None
+    admin_remarks: Optional[str] = None
+
     # FCM tokens for push notifications (multiple devices)
     fcm_tokens: List[str] = Field(default_factory=list)
 
