@@ -324,7 +324,7 @@ function RootLayoutNav({ onSessionRestoreDone }: { onSessionRestoreDone: () => v
           }}
         />
       </Stack>
-      {__DEV__ && !process.env.EXPO_PUBLIC_API_BASE_URL?.includes('railway.app') && (
+      {__DEV__ && !/railway\.app|api\.watchsphere\.io/.test(process.env.EXPO_PUBLIC_API_BASE_URL ?? '') && (
         <View style={[devBannerStyles.banner, { top: insets.top }]} pointerEvents="none">
           <Text style={devBannerStyles.text}>DEV</Text>
         </View>
