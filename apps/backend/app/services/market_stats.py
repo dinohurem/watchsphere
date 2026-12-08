@@ -27,6 +27,8 @@ from datetime import datetime, timedelta
 from statistics import median as _median
 from typing import Iterable, Optional
 
+from pymongo import UpdateOne
+
 from app.core.market_constants import LIST_PRICE_COUNTRIES, PERIOD_DAYS
 from app.services.fx import convert, load_rates
 
@@ -554,9 +556,12 @@ async def recompute_for(ws_codes: list[str]) -> None:
         chunk = codes[i:i + 200]
         listings = await _load_listings(chunk, rates)
         watches = await _watch_info(chunk)
-        for code in chunk:
-            data = compute_stats(code, listings.get(code, []), watches.get(code), rates, now)
-            await collection.update_one({"ws_code": code}, {"$set": data}, upsert=True)
+        ops = [
+            UpdateOne({"ws_code": code}, {"$set": compute_stats(code, listings.get(code, []), watches.get(code), rates, now)},
+                      upsert=True)
+            for code in chunk
+        ]
+        await collection.bulk_write(ops, ordered=False)  # one round trip per chunk, not per code
 
 
 async def recompute_all() -> int:

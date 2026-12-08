@@ -3,6 +3,8 @@ from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from pydantic import BaseModel
 from datetime import datetime, timedelta
 from beanie import PydanticObjectId
+from beanie.odm.bulk import BulkWriter
+from pymongo import UpdateMany
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 from bson import ObjectId
 import logging
@@ -442,6 +444,7 @@ async def import_order_rows(
     require_phone: bool = False,
     dispatch_alerts: bool = True,
     guard: bool = False,
+    timing: Optional[dict] = None,
 ) -> dict:
     """Turn generator/CSV rows into orders. Shared by the manual CSV import, the
     bridge daily-ingest and the automatic pipeline (generator spec §1).
@@ -465,8 +468,20 @@ async def import_order_rows(
     ``guard_rejected_row_list``. Returns stats plus ``new_order_ids``,
     ``refreshed_order_ids``, ``unmatched_row_list`` and ``quarantined_row_list``.
     """
+    import time as _time
+
     from app.services import fx as fx_service
     from app.services import offer_lifecycle as lifecycle
+
+    lap_at = _time.monotonic()
+
+    def lap(name: str) -> None:
+        """Seconds since the previous lap, added to ``timing[name]`` (the pipeline's per-export log)."""
+        nonlocal lap_at
+        now_ = _time.monotonic()
+        if timing is not None:
+            timing[name] = timing.get(name, 0.0) + now_ - lap_at
+        lap_at = now_
 
     fx_rates = await fx_service.load_rates()
     fieldnames = [f for f in (fieldnames or []) if not str(f).startswith("_")]
@@ -565,11 +580,14 @@ async def import_order_rows(
             ), {})
             per_msg[lk] = per_msg.get(lk, 0) + 1
 
+    refresh_writer = BulkWriter()  # reposts of existing offers: written together after the row loop
+    lap("load")
     use_guard = guard and lifecycle.guard_enabled()
     reference_prices = lifecycle.reference_prices(existing_orders) if use_guard else {}
     if use_guard:
         lifecycle.set_fx(fx_rates)
 
+    lap("index")
     for row in reader:
         total_rows += 1
         # Map German headers (handle potential variations)
@@ -893,7 +911,7 @@ async def import_order_rows(
                     existing_order.status = OrderStatus.ACTIVE
                 if not existing_order.first_seen_at:
                     existing_order.first_seen_at = existing_order.created_at
-                await existing_order.save()
+                await existing_order.save(bulk_writer=refresh_writer)  # one bulk_write, not a save per repost
                 refreshed_count += 1
                 refreshed_ids.append(str(existing_order.id))
                 continue
@@ -948,6 +966,7 @@ async def import_order_rows(
                 pending_row_index[id(new_doc)] = len(order_docs) - 1
                 touched_this_import[id(new_doc)] = (dup_phone, posted)
 
+    lap("rows")
     # Cross-record price sanity. validate_price above only knows brand minimums,
     # so a row like "HKD 103.000" among "HKD 942.000" peers, or an HKD amount
     # mislabelled USD, sails through it. Compare every priced row against the
@@ -991,8 +1010,18 @@ async def import_order_rows(
 
     quarantined_rows: list[dict] = []
     quarantined_indexes: dict[int, str] = {o.index: o.reason for o in outliers} if outliers else {}
+    # The reposts above are written before the price check below reads the active offers.
+    await refresh_writer.commit()
     # Price changes of existing offers: an outlier keeps the old price.
     price_updated_ids: list[str] = []
+    price_writer = BulkWriter()
+    from app.services import price_flags
+
+    # The active offers each price change is compared with, read once per WS code (not once per
+    # changed offer) and kept up to date as the changed offers below are rewritten.
+    recheck_pools = await price_flags.load_recheck_pools(
+        {(eo.ws_code or "").strip() for j, (eo, _u, _r) in enumerate(price_updates)
+         if n_new + j not in quarantined_indexes}, fx_rates) if price_updates else None
     for j, (eo, upd, src_row) in enumerate(price_updates):
         if n_new + j in quarantined_indexes:
             flagged_row = dict(src_row)
@@ -1015,13 +1044,12 @@ async def import_order_rows(
             eo.first_seen_at = posted
         # New price (held or active offer): the same check as a new offer; fine -> visible,
         # else held on the Approval page with the new flag.
-        from app.services import price_flags
-
-        await price_flags.recheck_held(eo, fx_rates)
-        await eo.save()
+        await price_flags.recheck_held(eo, fx_rates, pools=recheck_pools)
+        await eo.save(bulk_writer=price_writer)
         refreshed_count += 1
         refreshed_ids.append(str(eo.id))
         price_updated_ids.append(str(eo.id))
+    await price_writer.commit()
     quarantined_indexes = {i: r for i, r in quarantined_indexes.items() if i < n_new}
     if quarantined_indexes:
         for i, reason in quarantined_indexes.items():
@@ -1042,8 +1070,6 @@ async def import_order_rows(
     # Hold back suspicious prices: a new offer far from the other offers of the same WS code, year
     # and condition is created with status HELD and shows up on the Approval page (tab
     # "Suspicious prices") instead of in the order book. Alerts skip it (they only send active offers).
-    from app.services import price_flags
-
     held_new = await price_flags.check_new_orders(order_docs, fx_rates) if order_docs else []
 
     # Bulk insert
@@ -1067,8 +1093,10 @@ async def import_order_rows(
         ref_counts: dict[str, int] = {}
         for o in order_docs:
             ref_counts[o.reference] = ref_counts.get(o.reference, 0) + 1
-        for ref, count in ref_counts.items():
-            await Watch.find(Watch.reference == ref).update_many({"$inc": {"order_count": count}})
+        await Watch.get_motor_collection().bulk_write(
+            [UpdateMany({"reference": ref}, {"$inc": {"order_count": count}}) for ref, count in ref_counts.items()],
+            ordered=False,
+        )
 
         if dispatch_alerts:
             await dispatch_new_listings_safe(new_order_ids, order_docs)
@@ -1103,6 +1131,7 @@ async def import_order_rows(
         )
         files_expire_at = datetime.utcnow() + timedelta(minutes=FILES_TTL_MINUTES)
 
+    lap("write")
     # Medians / counts for every touched watch (generator spec §9).
     touched_ws = {o.ws_code for o in order_docs if o.ws_code}
     if refreshed_ids:
@@ -1115,6 +1144,7 @@ async def import_order_rows(
         from app.services.market_stats import recompute_for_safe
 
         await recompute_for_safe(sorted(touched_ws))
+    lap("recompute")
 
     # Update import record
     import_record.group_name = group_name or "CSV Import"

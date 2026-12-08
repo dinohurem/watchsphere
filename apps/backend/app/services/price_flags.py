@@ -229,14 +229,19 @@ async def check_new_orders(orders: List[Order], rates: Optional[dict] = None) ->
     pairs = [(o.source_text, o.whatsapp_phone) for _, o in todo if o.source_text]
     stored_siblings = await _siblings_by_text(t for t, _ in pairs)
     held: List[Order] = []
+    # The offers of this import by message (source text + phone): looked up, not rescanned per offer.
+    by_message: Dict[tuple, List[tuple]] = {}
+    for j, other in todo:
+        if other.source_text:
+            by_message.setdefault((other.source_text, other.whatsapp_phone), []).append((j, other))
     for i, o in todo:
         l = listing_of[i]
         pool = ms.median_eligible(pools.get(l.ws_code, []) + news.get(l.ws_code, []))
         siblings = list(stored_siblings.get((o.source_text, o.whatsapp_phone), []))
-        for j, other in todo:  # the other offers of this import that came from the same message
-            if j != i and o.source_text and other.source_text == o.source_text \
-                    and other.whatsapp_phone == o.whatsapp_phone:
-                siblings.append((other.ws_code, other.price, other.currency))
+        if o.source_text:  # the other offers of this import that came from the same message
+            for j, other in by_message.get((o.source_text, o.whatsapp_phone), ()):
+                if j != i:
+                    siblings.append((other.ws_code, other.price, other.currency))
         flag = classify(l, pool, rates, siblings)
         if flag:
             o.status = OrderStatus.HELD
@@ -245,18 +250,49 @@ async def check_new_orders(orders: List[Order], rates: Optional[dict] = None) ->
     return held
 
 
-async def recheck_held(order: Order, rates: Optional[dict] = None) -> None:
+async def load_recheck_pools(ws_codes: Iterable[str], rates: dict) -> Dict[str, List[ms.Listing]]:
+    """The active offers ``recheck_held`` compares with, for many WS codes in one read."""
+    return await _active_pools(ws_codes, rates)
+
+
+def _sync_recheck_pool(pools: Dict[str, List[ms.Listing]], order: Order, rates: dict) -> None:
+    """Bring the cached pool of the order's WS code in line with the order as it is about to be
+    stored (what a fresh ``_active_pools`` read after the save would return)."""
+    l = ms.listing_from_order(order, rates)
+    pool = pools.setdefault(l.ws_code, [])
+    otype = getattr(order.order_type, "value", order.order_type)
+    status = getattr(order.status, "value", order.status)
+    keep = otype == OrderType.SELL.value and status == OrderStatus.ACTIVE.value and not order.excluded_from_median
+    for k, p in enumerate(pool):
+        if p.id == l.id:
+            if keep:
+                pool[k] = l
+            else:
+                del pool[k]
+            return
+    if keep:
+        pool.append(l)
+
+
+async def recheck_held(order: Order, rates: Optional[dict] = None,
+                       pools: Optional[Dict[str, List[ms.Listing]]] = None) -> None:
     """An offer got a new price from a repost (held or active): check again against the other
     active offers; fine -> visible, else held with the new flag. Before Dec 2026 only held
-    offers were checked, so a repost could move an active offer to any price."""
+    offers were checked, so a repost could move an active offer to any price.
+
+    ``pools``: active offers per WS code read in advance (``load_recheck_pools``) by a caller that
+    rechecks many offers; kept up to date here instead of one query per offer."""
     if rates is None:
         rates = await fx.load_rates()
     if not _is_checkable(order):
         return
     l = ms.listing_from_order(order, rates)
     own = str(order.id) if getattr(order, "id", None) else None
-    pool = ms.median_eligible([p for p in (await _active_pools([l.ws_code], rates)).get(l.ws_code, [])
-                               if p.id != own])  # not compared with its own old price
+    if pools is not None and l.ws_code in pools:
+        peers = pools[l.ws_code]
+    else:
+        peers = (await _active_pools([l.ws_code], rates)).get(l.ws_code, [])
+    pool = ms.median_eligible([p for p in peers if p.id != own])  # not compared with its own old price
     flag = classify(l, pool, rates)
     if flag:
         order.status = OrderStatus.HELD
@@ -264,6 +300,8 @@ async def recheck_held(order: Order, rates: Optional[dict] = None) -> None:
     else:
         order.status = OrderStatus.ACTIVE
         order.price_flag = None
+    if pools is not None and l.ws_code in pools:
+        _sync_recheck_pool(pools, order, rates)
 
 
 async def scan_active(dry_run: bool = True) -> dict:
