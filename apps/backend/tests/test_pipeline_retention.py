@@ -45,7 +45,7 @@ async def _image(db, days_ago: float) -> str:
 async def test_old_extracted_listings_go_new_ones_stay(db):
     database, _ = db
     await database["extracted_watch_listings"].insert_many(
-        [{"_id": _oid(20)}, {"_id": _oid(15)}, {"_id": _oid(13)}, {"_id": _oid(1)}])
+        [{"_id": _oid(20)}, {"_id": _oid(8)}, {"_id": _oid(6)}, {"_id": _oid(1)}])
 
     out = await pipeline.retention_cleanup(NOW)
 

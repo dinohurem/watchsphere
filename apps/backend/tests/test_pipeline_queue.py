@@ -335,6 +335,97 @@ async def test_workers_pick_different_uploads(upload_db, fake_processing, monkey
     assert sorted(fake_processing["order"]) == sorted(f"G{i}" for i in range(8))
 
 
+@pytest.mark.asyncio
+async def test_idle_workers_stay_for_uploads_that_arrive_while_one_is_busy(upload_db, monkeypatch):
+    """8 Dec 2026: the queue ran empty, every worker but the one on a long upload left, and that one
+    then processed each later hourly batch alone (1 of 8 workers, 9 h behind)."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PIPELINE_WORKERS", 4)
+    monkeypatch.setattr(pipeline, "QUEUE_POLL_SECONDS", 0.005)
+    seen = {"running": 0, "max_running": 0, "done": []}
+    long_started = asyncio.Event()
+
+    async def fake(upload):
+        seen["running"] += 1
+        seen["max_running"] = max(seen["max_running"], seen["running"])
+        if upload.group_name == "long":
+            long_started.set()
+            await asyncio.sleep(0.2)
+        else:
+            await asyncio.sleep(0.05)
+        seen["done"].append(upload.group_name)
+        seen["running"] -= 1
+        return {"new_messages": 0}
+
+    async def no_delete(bucket, file_id):
+        return None
+
+    monkeypatch.setattr(pipeline, "_process_claimed", fake)
+    monkeypatch.setattr(pipeline, "_delete", no_delete)
+    await _upload("long", 30)
+    pipeline.kick_processing()
+    await long_started.wait()
+    await asyncio.sleep(0.02)  # the other workers have found the queue empty by now
+    for i in range(6):  # the next hourly batch
+        await _upload(f"G{i}", 10 - i)
+    await pipeline._drain_task
+    assert seen["max_running"] == 4
+    assert sorted(seen["done"]) == sorted(["long"] + [f"G{i}" for i in range(6)])
+
+
+@pytest.mark.asyncio
+async def test_a_hung_upload_is_stopped_and_frees_its_worker(upload_db, monkeypatch):
+    from app.core.config import settings
+    from app.models.pipeline import PipelineUpload
+
+    monkeypatch.setattr(settings, "PIPELINE_WORKERS", 1)
+    monkeypatch.setattr(pipeline, "UPLOAD_TIMEOUT_SECONDS", 0.05)
+    done = []
+
+    async def fake(upload):
+        if upload.group_name == "hung":
+            await asyncio.sleep(30)
+        done.append(upload.group_name)
+        return {"new_messages": 0}
+
+    async def no_delete(bucket, file_id):
+        return None
+
+    monkeypatch.setattr(pipeline, "_process_claimed", fake)
+    monkeypatch.setattr(pipeline, "_delete", no_delete)
+    hung = await _upload("hung", 30)
+    await _upload("next", 10)
+    pipeline.kick_processing()
+    await asyncio.wait_for(pipeline._drain_task, 5)
+    assert done == ["next"]
+    again = await PipelineUpload.get(hung.id)
+    assert again.status.value == "failed" and "queued again" in again.error
+
+
+@pytest.mark.asyncio
+async def test_a_worker_survives_an_error_outside_the_upload(upload_db, fake_processing, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PIPELINE_WORKERS", 1)
+    monkeypatch.setattr(pipeline, "QUEUE_POLL_SECONDS", 0.005)
+    real = pipeline.process_upload
+    calls = {"n": 0}
+
+    async def flaky(upload_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("database went away")
+        return await real(upload_id)
+
+    monkeypatch.setattr(pipeline, "process_upload", flaky)
+    await _upload("A", 20)
+    await _upload("B", 10)
+    pipeline.kick_processing()
+    await asyncio.wait_for(pipeline._drain_task, 5)
+    assert fake_processing["order"] == ["B"]  # the only worker went on to the next upload
+
+
 # --- abandoned uploads (deploy overlap, Dec 2026) ----------------------------------
 
 async def _processing(group, heartbeat_minutes_ago):
