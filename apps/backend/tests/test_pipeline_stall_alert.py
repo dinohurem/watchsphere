@@ -156,3 +156,27 @@ async def test_recent_export_is_not_a_missing_export(db):
     assert pipeline_alert.no_uploads(status) is False
     assert pipeline_alert.is_stalled(status) is False
     assert status["last_upload_at"] == NOW - timedelta(hours=1)
+
+
+@pytest.mark.asyncio
+async def test_queue_hours_behind_alerts_although_orders_are_created(db):
+    """8 Dec 2026: one of eight workers was left; orders were still created, the queue was 9 h behind."""
+    _, sent = db
+    await _upload(NOW - timedelta(hours=9))
+    await _upload(NOW - timedelta(minutes=5), status="processing")
+    await _order(NOW - timedelta(minutes=3))
+    out = await pipeline_alert.check_and_alert(NOW)
+    assert out["stalled"] is True and len(sent) == 1
+    assert "Processing is behind" in sent[0] and "1 of" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_a_short_queue_or_waiting_backfills_do_not_alert(db):
+    _, sent = db
+    await _upload(NOW - timedelta(minutes=50))
+    await pipeline_alert_coll("pipeline_uploads").insert_one({
+        "group_name": "old", "status": "received", "attempts": 0, "backfill": True,
+        "received_at": NOW - timedelta(days=3), "run_ids": {}, "stats": {}})
+    await _order(NOW - timedelta(minutes=3))
+    out = await pipeline_alert.check_and_alert(NOW)
+    assert out["stalled"] is False and sent == []

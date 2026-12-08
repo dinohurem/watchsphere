@@ -34,6 +34,8 @@ async def pipeline_status(now: Optional[datetime] = None, hours: Optional[float]
     uploads = PipelineUpload.get_motor_collection()
     waiting = {"status": UploadStatus.RECEIVED.value, "attempts": {"$lt": pipeline.MAX_ATTEMPTS}}
     oldest = await uploads.find_one(waiting, {"received_at": 1, "error": 1}, sort=[("received_at", 1)])
+    oldest_live = await uploads.find_one({**waiting, "backfill": {"$ne": True}}, {"received_at": 1},
+                                         sort=[("received_at", 1)])
     newest_order = await Order.get_motor_collection().find_one(
         {"first_seen_at": {"$ne": None}, "whatsapp_phone": {"$nin": [None, ""]}},
         {"first_seen_at": 1}, sort=[("first_seen_at", -1)],
@@ -73,6 +75,8 @@ async def pipeline_status(now: Optional[datetime] = None, hours: Optional[float]
         "pause_limit_mib": settings.PIPELINE_PAUSE_DATA_MB,
         "no_upload_hours": settings.PIPELINE_NO_UPLOAD_ALERT_HOURS,
         "oldest_waiting_since": oldest.get("received_at") if oldest else None,
+        "oldest_live_waiting_since": oldest_live.get("received_at") if oldest_live else None,
+        "lag_hours": settings.PIPELINE_LAG_ALERT_HOURS,
         "oldest_waiting_note": (oldest or {}).get("error"),
         "failed_uploads_in_window": await uploads.count_documents(
             {"status": UploadStatus.FAILED.value, "received_at": {"$gte": window_start}}),
@@ -89,10 +93,18 @@ def no_uploads(status: dict[str, Any]) -> bool:
     return bool(hours) and last is not None and status["now"] - last > timedelta(hours=hours)
 
 
+def behind(status: dict[str, Any]) -> bool:
+    """Processing runs but does not keep up: the oldest live export has waited longer than
+    ``PIPELINE_LAG_ALERT_HOURS``. Backfills wait behind live exports on purpose and do not count."""
+    hours = status.get("lag_hours")
+    oldest = status.get("oldest_live_waiting_since")
+    return bool(hours) and oldest is not None and status["now"] - oldest > timedelta(hours=hours)
+
+
 def is_stalled(status: dict[str, Any]) -> bool:
-    """No export for hours, or exports arrived in the window but the newest imported order
-    is older than the window."""
-    if no_uploads(status):
+    """No export for hours, the queue is hours behind, or exports arrived in the window but the
+    newest imported order is older than the window."""
+    if no_uploads(status) or behind(status):
         return True
     hours = status["window_hours"]
     if not hours or status["uploads_in_window"] == 0:
@@ -110,6 +122,11 @@ def alert_lines(status: dict[str, Any]) -> list[str]:
     if no_uploads(status):
         lines.append(f"No export received from the Mac mini since {ts(status['last_upload_at'])}. "
                      "Check that the Mac mini is on and the export job runs.")
+    if behind(status):
+        lines.append(f"Processing is behind: the oldest live export has waited since "
+                     f"{ts(status['oldest_live_waiting_since'])}. {status['processing_uploads']} of "
+                     f"{status['workers']} workers are busy; {status['processed_last_hour']} exports were "
+                     f"processed in the last hour, {status['received_last_hour']} arrived.")
     lines += [
         f"Exports received in the last {status['window_hours']:g} h: {status['uploads_in_window']}",
         f"Newest order created: {ts(status['last_order_at'])}",

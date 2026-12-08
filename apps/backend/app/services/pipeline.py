@@ -1221,6 +1221,15 @@ async def database_size_mib() -> float:
     return (stats.get("dataSize", 0) + stats.get("indexSize", 0)) / (1024 * 1024)
 
 
+async def database_disk_percent() -> Optional[float]:
+    """How full the cluster's disk is, in percent; None when the server does not report it."""
+    from app.models.pipeline import PipelineUpload
+
+    stats = await PipelineUpload.get_motor_collection().database.command("dbstats")
+    total = stats.get("fsTotalSize") or 0
+    return 100.0 * (stats.get("fsUsedSize") or 0) / total if total else None
+
+
 async def pause_reason() -> Optional[str]:
     """Why uploads must not be processed right now, or None."""
     from app.core.config import settings
@@ -1228,6 +1237,17 @@ async def pause_reason() -> Optional[str]:
     blocked = ai_blocked_provider()
     if blocked:
         return f"AI provider {blocked} is out of credit"
+    percent = settings.PIPELINE_PAUSE_DISK_PERCENT
+    if percent:
+        try:
+            used = await database_disk_percent()
+        except Exception as exc:  # stats unavailable: do not block processing on it
+            logger.warning("pipeline: could not read database disk use: %s", exc)
+            used = None
+        if used is not None and used >= percent:
+            logger.error("pipeline: database disk is %.0f %% full (pause limit %d %%); processing paused",
+                         used, percent)
+            return f"Database disk is {used:.0f} % full, at or above the {percent} % pause limit"
     limit = settings.PIPELINE_PAUSE_DATA_MB
     if limit:
         try:
@@ -1851,7 +1871,9 @@ GENERATOR_FILE_DAYS = 1      # generator CSV / rows files: read within minutes o
 UNUSED_IMAGE_HOURS = 6       # an approval image no item / order points to
 # Dec 2026: the database filled up (Flex, 5 GB) and processing paused for days. These grow
 # by ~150-200 MB a day and nothing ever removed them:
-EXTRACTED_LISTING_DAYS = 14  # parsed WhatsApp lines (extracted_watch_listings), ~120k a day
+# parsed WhatsApp lines (extracted_watch_listings). 0.5-1.6 million a day since the pipeline keeps
+# up (Dec 2026); 14 days of them were 6.7 million rows and half of all stored data.
+EXTRACTED_LISTING_DAYS = 7
 REVIEW_IMAGE_DAYS = 10       # approval photos in MongoDB, unless an active order shows them
 REVIEW_ITEM_DAYS = 7         # Unsure / AI-decision rows nobody reviewed (or reposted) in a week
 

@@ -347,3 +347,28 @@ async def test_retention_removes_outage_and_stale_items_only(item_db, monkeypatc
         seen = i.last_seen_at or i.created_at
         assert i.expires_at == seen + timedelta(days=pipeline.NOT_IN_DATABASE_TTL_DAYS)
     assert (await PipelineItem.find_one({"kind": "not_in_database", "status": "resolved"})).expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_pause_follows_the_disk_not_the_uncompressed_data_size(item_db, monkeypatch):
+    """Dec 2026: 7.3 GB of data was 2.4 GB on a 13 GB disk; the MiB limit of the old quota plan
+    would have paused a healthy cluster. The disk percentage is what counts."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PIPELINE_PAUSE_DISK_PERCENT", 95)
+    monkeypatch.setattr(settings, "PIPELINE_PAUSE_DATA_MB", 0)
+    disk = {"percent": 79.0}
+
+    async def fake_disk():
+        return disk["percent"]
+
+    async def huge():
+        return 50000.0
+
+    monkeypatch.setattr(pipeline, "database_disk_percent", fake_disk)
+    monkeypatch.setattr(pipeline, "database_size_mib", huge)
+    assert await pipeline.pause_reason() is None
+    disk["percent"] = 96.0
+    assert "96 % full" in await pipeline.pause_reason()
+    disk["percent"] = None  # a server that does not report its disk never pauses on it
+    assert await pipeline.pause_reason() is None

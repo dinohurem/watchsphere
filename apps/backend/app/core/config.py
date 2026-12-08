@@ -95,15 +95,24 @@ class Settings(BaseSettings):
     # Extra recipients of the daily pipeline report, besides all admins.
     # Comma-separated, e.g. "po@example.com, ops@example.com".
     PIPELINE_REPORT_EXTRA_RECIPIENTS: str = ""
-    # Processing pauses while the database holds more than this (MiB of data plus
-    # indexes, which is what the Atlas space quota counts). Uploads are still accepted and wait in the queue. The Flex
-    # tier blocks every write at 5120 MB. 0 disables the check.
-    PIPELINE_PAUSE_DATA_MB: int = 4600
+    # Processing pauses while the database disk is this full (percent of the cluster's disk, from
+    # dbStats). Uploads are still accepted and wait in the queue. Atlas storage auto-scaling grows
+    # the disk at 90 %, so this only triggers when that did not happen. 0 disables the check.
+    PIPELINE_PAUSE_DISK_PERCENT: int = 95
+    # Only for plans with a data quota (Flex blocks every write at 5120 MB of data plus indexes):
+    # pause above this many MiB of uncompressed data plus indexes. On a dedicated cluster the disk
+    # check above is the real limit (Dec 2026: 7.3 GB of data was 2.4 GB on disk, and this limit
+    # would have paused a healthy cluster). 0 disables the check.
+    PIPELINE_PAUSE_DATA_MB: int = 0
     # Email the admins when exports arrived but no order was created for this many
     # hours (paused worker, empty AI credit, ...). 0 disables the alert.
     PIPELINE_STALL_ALERT_HOURS: float = 2
     # While it stays stalled, repeat the email at most this often.
     PIPELINE_STALL_ALERT_REPEAT_HOURS: float = 6
+    # Also alert when processing runs but falls behind: the oldest live export has waited this
+    # many hours (8 Dec 2026: one of eight workers was left, the queue was 9 h behind and orders
+    # were still being created, so the stall alert stayed silent). 0 disables it.
+    PIPELINE_LAG_ALERT_HOURS: float = 2
     # Also alert when no export arrived for this many hours (the Mac mini stopped sending).
     PIPELINE_NO_UPLOAD_ALERT_HOURS: float = 3
     # Uploads processed at the same time (never two of the same group). Each run
