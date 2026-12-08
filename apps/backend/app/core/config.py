@@ -149,6 +149,21 @@ class Settings(BaseSettings):
     # an export with 450 review rows took 4 rounds of slow gpt-6-sol calls and the queue fell
     # behind the ~65 hourly exports (Dec 2026).
     AI_REVIEW_CONCURRENCY: int = 16
+    # Hard daily cap on OpenAI/Claude spend in USD (UTC day); 0 disables. Once today's recorded
+    # spend reaches it the review sends the remaining rows to Unsure and verification, matching
+    # and image analysis behave as when the AI is unavailable. The pipeline itself never pauses
+    # for it (app/services/ai_budget.py). Overshoot is a few in-flight batches.
+    AI_DAILY_BUDGET_USD: float = 15.0
+    # USD per million tokens, {model: {"in": .., "out": ..}}, used only to turn the usage the APIs
+    # report into dollars for the budget. THESE DEFAULTS ARE ASSUMPTIONS: check them against the
+    # OpenAI price list and override via the AI_PRICES_PER_MTOK env var (JSON). A model that is not
+    # listed is priced as the most expensive listed one, so the budget errs on the safe side.
+    AI_PRICES_PER_MTOK: dict = {
+        "gpt-6-sol": {"in": 2.0, "out": 10.0},
+        "gpt-6-luna": {"in": 0.10, "out": 0.50},
+    }
+    # Cached prompt tokens are billed at this share of the input price.
+    AI_CACHED_INPUT_RATIO: float = 0.1
     # Public web app URL, used for links in admin emails (approval page).
     WEB_APP_URL: str = "https://watchsphere.io"
 

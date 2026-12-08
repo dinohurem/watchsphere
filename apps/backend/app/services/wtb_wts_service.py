@@ -1587,12 +1587,15 @@ async def _request_json_array(client, prompt: str, label: str) -> tuple[list[dic
     when the call fails or the reply is not an array.
     Returns (elements, truncated)."""
     from app.core.config import settings
-    from app.services import ai_credit
+    from app.services import ai_budget, ai_credit
 
     if ai_credit.is_exhausted("openai"):
         return [], False  # the pipeline discards this run and waits for credit
 
     for attempt in (1, 2):
+        if not await ai_budget.allowed():
+            logger.info(f"{label}: daily AI budget reached, batch skipped")
+            return [], False  # same as no AI: the rows keep their deterministic result
         try:
             response = await client.chat.completions.create(
                 model=settings.OPENAI_TEXT_MODEL,
@@ -1607,6 +1610,7 @@ async def _request_json_array(client, prompt: str, label: str) -> tuple[list[dic
                 await asyncio.sleep(AI_RETRY_DELAY)
             continue
 
+        await ai_budget.record(settings.OPENAI_TEXT_MODEL, getattr(response, "usage", None))
         choice = response.choices[0]
         truncated = choice.finish_reason == "length"
         items = _parse_json_array(choice.message.content or "")
@@ -1816,7 +1820,7 @@ JSON array:"""
 # the AI verification and OpenAI answered with timeouts (Dec 2026: 57% of the parsed lines had been
 # verified before). A verdict depends only on the item (line, current match, price, candidates), so
 # the same item reuses it for VERDICT_CACHE_DAYS. Bump VERDICT_CACHE_VERSION when the prompt changes.
-VERDICT_CACHE_DAYS = 3
+VERDICT_CACHE_DAYS = 14  # was 3; the hit rate was ~91% and OpenAI cost is capped by AI_DAILY_BUDGET_USD
 VERDICT_CACHE_VERSION = "v1"
 _verdict_index_ready = False
 
@@ -4453,10 +4457,14 @@ async def _image_analysis_pass(
     if not media_archive:
         return [], 0, 0
 
+    from app.services import ai_budget
     from app.services.vision_matching import create_client
     client = create_client()
     if client is None:
         logger.info("image analysis: skipped — no OPENAI_API_KEY configured")
+        return [], 0, 0
+    if not await ai_budget.allowed():
+        logger.info("image analysis: skipped — daily AI budget reached")
         return [], 0, 0
 
     # --- 1. Ambiguous rows: which catalog variant is it? ---

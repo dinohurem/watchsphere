@@ -10,18 +10,27 @@ everything that is not an explicit, valid "sure" counts as unsure.
 Every batch is reviewed ``AI_REVIEW_PASSES`` times independently (candidate order shuffled
 per pass). A row is sure only when every pass is sure and all picked the same candidate.
 A provider that is out of credit is skipped; the other one (if it has a key) takes the batch.
+
+Dealers repost the same list hourly with one line changed, so a model verdict is cached for
+VERDICT_CACHE_DAYS under (mode, sender, line, candidates, model); only cache misses are sent to the
+model and count against MAX_REVIEW_ROWS. Outcomes where the model did not really answer (cap
+exceeded, provider error, daily budget reached) are never cached.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Optional
 
 from app.core.config import settings
+from app.services import ai_budget
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +38,8 @@ BATCH_SIZE = 15
 REVIEW_CONCURRENCY = 8      # batches in flight at once when AI_REVIEW_CONCURRENCY is unset
 MAX_REVIEW_ROWS = 450       # per export; the rest goes to Unsure
 MAX_CANDIDATES = 3
+VERDICT_CACHE_DAYS = 14     # a hit extends it, so a list reposted every hour stays cached
+VERDICT_CACHE_VERSION = "r1"  # bump when SYSTEM_PROMPT / OUTPUT_SCHEMA change
 
 SYSTEM_PROMPT = """You review watch listings from WhatsApp dealer groups for WatchSphere, a \
 watch trading platform. For each listing you get the dealer's original message text and 2-3 \
@@ -75,6 +86,8 @@ class ReviewDecision:
     ws_code: Optional[str]
     reason: str
     alias: Optional[str] = None
+    # False when the model did not really answer (pass failed, row missing from the reply, budget).
+    cacheable: bool = True
 
 
 def providers() -> list[str]:
@@ -148,7 +161,7 @@ def parse_decisions(payload: dict, items: list[dict]) -> dict[str, ReviewDecisio
     """Validate the model's answer: unknown ids, ws codes outside the candidates
     or missing rows all become unsure."""
     by_id = {item["id"]: item for item in items}
-    out = {item["id"]: ReviewDecision(False, None, "No AI decision") for item in items}
+    out = {item["id"]: ReviewDecision(False, None, "No AI decision", cacheable=False) for item in items}
     for d in (payload or {}).get("decisions", []) or []:
         item = by_id.get(str(d.get("id")))
         if not item:
@@ -166,6 +179,14 @@ def parse_decisions(payload: dict, items: list[dict]) -> dict[str, ReviewDecisio
 
 class _CreditError(Exception):
     """The provider refused the call for lack of credit."""
+
+
+class _BudgetError(Exception):
+    """The daily AI budget is reached (ai_budget); nothing was sent."""
+
+
+def _budget_decisions(items: list[dict]) -> dict[str, ReviewDecision]:
+    return {i["id"]: ReviewDecision(False, None, ai_budget.BUDGET_REASON, cacheable=False) for i in items}
 
 
 def shuffled_for_pass(items: list[dict], pass_no: int) -> list[dict]:
@@ -214,6 +235,7 @@ async def _request_anthropic(client, items: list[dict]) -> Optional[dict]:
         return None
 
     usage = getattr(response, "usage", None)
+    await ai_budget.record(settings.ANTHROPIC_REVIEW_MODEL, usage)
     _add_usage("anthropic", settings.ANTHROPIC_REVIEW_MODEL,
                getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0))
     if response.stop_reason in ("refusal", "max_tokens"):
@@ -261,6 +283,7 @@ async def _request_openai(client, items: list[dict]) -> Optional[dict]:
                 continue
             return None
         usage = getattr(response, "usage", None)
+        await ai_budget.record(model, usage)
         _add_usage("openai", model, getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0))
         choice = response.choices[0]
         if choice.finish_reason in ("length", "content_filter"):
@@ -279,7 +302,9 @@ def combine_passes(passes: list[Optional[dict[str, ReviewDecision]]],
         rid = item["id"]
         ds = [p.get(rid) if p else None for p in passes]
         if any(d is None for d in ds):
-            out[rid] = ReviewDecision(False, None, "AI review incomplete: a pass failed")
+            out[rid] = ReviewDecision(False, None, "AI review incomplete: a pass failed", cacheable=False)
+        elif not all(d.cacheable for d in ds):
+            out[rid] = ReviewDecision(False, None, next(d.reason for d in ds if not d.cacheable), cacheable=False)
         elif len({d.ws_code for d in ds if d.sure}) > 1:
             out[rid] = ReviewDecision(False, None, "AI passes disagreed on the watch")
         elif not all(d.sure for d in ds):
@@ -296,11 +321,15 @@ async def _review_with(provider: str, client, items: list[dict]) -> dict[str, Re
     request = _request_openai if provider == "openai" else _request_anthropic
 
     async def one_pass(n: int) -> Optional[dict[str, ReviewDecision]]:
+        if not await ai_budget.allowed():  # checked before every call, not only per export
+            raise _BudgetError
         view = shuffled_for_pass(items, n)
         payload = await request(client, view)
         return parse_decisions(payload, view) if payload is not None else None
 
     results = await asyncio.gather(*(one_pass(n) for n in range(review_passes())), return_exceptions=True)
+    if any(isinstance(r, _BudgetError) for r in results):
+        return _budget_decisions(items)
     if any(isinstance(r, _CreditError) for r in results):
         raise _CreditError
     for r in results:
@@ -336,11 +365,87 @@ def make_clients() -> dict:
     return clients
 
 
+_verdict_index_ready = False
+
+
+def _review_model() -> str:
+    """The model the preferred provider reviews with, plus the pass count: a verdict from one pass
+    is not the verdict of two agreeing passes."""
+    usable = providers()
+    model = settings.ANTHROPIC_REVIEW_MODEL if usable and usable[0] == "anthropic" else settings.OPENAI_REVIEW_MODEL
+    return f"{model}x{review_passes()}"
+
+
+def _verdict_key(item: dict, model: str) -> str:
+    text = re.sub(r"\s+", " ", item.get("text") or "").strip().lower()
+    cands = ",".join(sorted(str(c.get("ws_code") or "").lower() for c in item["candidates"][:MAX_CANDIDATES]))
+    parts = [VERDICT_CACHE_VERSION, (item.get("mode") or "").upper(), str(item.get("sender") or "").strip(),
+             text, cands, model]
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _verdict_collection():
+    from app.models.watch import Watch
+
+    return Watch.get_motor_collection().database["ai_review_cache"]
+
+
+async def _cached_decisions(items: list[dict], model: str) -> dict[str, ReviewDecision]:
+    """{row id: decision} for the rows reviewed before; a hit extends the entry's life. Never fails the run."""
+    global _verdict_index_ready
+    try:
+        coll = _verdict_collection()
+        if not _verdict_index_ready:
+            await coll.create_index("expires_at", expireAfterSeconds=0)
+            await coll.create_index("key", unique=True)
+            _verdict_index_ready = True
+        now = datetime.utcnow()
+        keys: dict[str, list[str]] = {}
+        for it in items:
+            keys.setdefault(_verdict_key(it, model), []).append(it["id"])
+        out: dict[str, ReviewDecision] = {}
+        hit_keys = []
+        async for d in coll.find({"key": {"$in": list(keys)}, "expires_at": {"$gt": now}}):
+            v = d["verdict"]
+            hit_keys.append(d["key"])
+            for rid in keys[d["key"]]:
+                out[rid] = ReviewDecision(bool(v["sure"]), v.get("ws_code"), v.get("reason") or "", v.get("alias"))
+        if hit_keys:
+            await coll.update_many({"key": {"$in": hit_keys}},
+                                   {"$set": {"expires_at": now + timedelta(days=VERDICT_CACHE_DAYS)}})
+        return out
+    except Exception as e:
+        logger.warning("ai_review: verdict cache unavailable: %s", e)
+        return {}
+
+
+async def _store_decisions(items: list[dict], decisions: dict[str, ReviewDecision], model: str) -> None:
+    from pymongo import UpdateOne
+
+    expires = datetime.utcnow() + timedelta(days=VERDICT_CACHE_DAYS)
+    ops = {}
+    for item in items:
+        d = decisions.get(item["id"])
+        if d is None or not d.cacheable:
+            continue
+        key = _verdict_key(item, model)
+        verdict = {"sure": d.sure, "ws_code": d.ws_code, "reason": d.reason, "alias": d.alias}
+        ops[key] = UpdateOne({"key": key}, {"$set": {"key": key, "verdict": verdict, "expires_at": expires}},
+                             upsert=True)
+    if not ops:
+        return
+    try:
+        await _verdict_collection().bulk_write(list(ops.values()), ordered=False)
+    except Exception as e:
+        logger.warning("ai_review: verdict cache not saved: %s", e)
+
+
 async def review_rows(items: list[dict]) -> dict[str, ReviewDecision]:
     """Review needs-review rows.
 
     items: [{"id": str, "text": str, "candidates": [{"ws_code", "brand", "model",
-    "reference", "reason"}]}]. Rows without candidates are unsure without an API call.
+    "reference", "reason"}], "mode": "WTS"|"WTB", "sender": phone}]. Rows without candidates are
+    unsure without an API call. mode and sender only scope the verdict cache.
     """
     results = {item["id"]: ReviewDecision(False, None, "AI review unavailable") for item in items}
     reviewable = [i for i in items if i.get("text") and i.get("candidates")]
@@ -350,13 +455,23 @@ async def review_rows(items: list[dict]) -> dict[str, ReviewDecision]:
     if not reviewable or not is_enabled():
         return results
 
+    # Dealers repost the same list hourly: only rows without a cached verdict go to the model.
+    model = _review_model()
+    cached = await _cached_decisions(reviewable, model)
+    results.update(cached)
+    misses = [i for i in reviewable if i["id"] not in cached]
+
     # One export can hold thousands of review rows (a group's first run, a catch-up after an
     # outage). Reviewing them one batch after another held a worker for hours and stalled the
-    # whole queue (Nov 2026): batches run in parallel, and past MAX_REVIEW_ROWS the rest goes
-    # to "Unsure" for a human instead of blocking every other group.
-    for item in reviewable[MAX_REVIEW_ROWS:]:
+    # whole queue (Nov 2026): batches run in parallel, and past MAX_REVIEW_ROWS of misses the rest
+    # goes to "Unsure" for a human instead of blocking every other group.
+    for item in misses[MAX_REVIEW_ROWS:]:
         results[item["id"]] = ReviewDecision(False, None, "Not reviewed by the AI: too many rows in one export")
-    reviewable = reviewable[:MAX_REVIEW_ROWS]
+    misses = misses[:MAX_REVIEW_ROWS]
+    logger.info("ai_review: %d row(s), %d cache hit(s), %d sent to the model", len(reviewable), len(cached),
+                len(misses))
+    if not misses:
+        return results
     clients = make_clients()
     gate = asyncio.Semaphore(review_concurrency())
     started = time.monotonic()
@@ -365,10 +480,13 @@ async def review_rows(items: list[dict]) -> dict[str, ReviewDecision]:
         async with gate:
             return await _review_batch(clients, batch)
 
-    for part in await asyncio.gather(*(run(reviewable[i:i + BATCH_SIZE])
-                                       for i in range(0, len(reviewable), BATCH_SIZE))):
-        results.update(part)
-    sure = sum(1 for i in reviewable if results[i["id"]].sure)
-    logger.info("ai_review: %d row(s), %d sure, %d pass(es) in %.1fs", len(reviewable), sure,
+    fresh: dict[str, ReviewDecision] = {}
+    for part in await asyncio.gather(*(run(misses[i:i + BATCH_SIZE])
+                                       for i in range(0, len(misses), BATCH_SIZE))):
+        fresh.update(part)
+    results.update(fresh)
+    await _store_decisions(misses, fresh, model)
+    sure = sum(1 for i in misses if results[i["id"]].sure)
+    logger.info("ai_review: %d row(s) reviewed, %d sure, %d pass(es) in %.1fs", len(misses), sure,
                 review_passes(), time.monotonic() - started)
     return results
