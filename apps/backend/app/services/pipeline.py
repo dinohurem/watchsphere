@@ -89,6 +89,10 @@ RECOVERY_RETRY_SECONDS = 60
 # While processing is paused (AI out of credit, database nearly full) the worker
 # looks again this often.
 PAUSE_RETRY_SECONDS = 10 * 60
+# One upload may run this long. Its heartbeat keeps beating while it hangs, so nothing else would
+# ever free its worker (normal runs take 1-8 min, the slowest seen 16). It fails, and the recovery
+# sweep queues it again up to MAX_ATTEMPTS.
+UPLOAD_TIMEOUT_SECONDS = 45 * 60
 _retry_task: Optional[asyncio.Task] = None
 
 
@@ -1047,7 +1051,10 @@ async def _process_one(upload_id: str) -> dict:
         reason = await pause_reason()
         if reason:
             raise ProcessingPaused(reason)
-        stats = await _process_claimed(upload)
+        try:
+            stats = await asyncio.wait_for(_process_claimed(upload), UPLOAD_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"no result after {UPLOAD_TIMEOUT_SECONDS // 60} min; stopped and queued again")
         timing = stats.get("timing") or {}
         logger.info("pipeline: %s done in %.0fs: %s new message(s), %s parsed, %s repost(s), %s waited, "
                     "%s new order(s); %s", upload.group_name, time.monotonic() - t0, stats.get("new_messages", 0),
@@ -1170,8 +1177,10 @@ async def _drain_received() -> None:
             try:
                 result = await process_upload(upload_id)
             except Exception as exc:  # process_upload records failures itself; this is the DB going away
-                logger.exception("pipeline: worker stopped: %s", exc)
-                return
+                # The worker stays: one that left never came back for the rest of the drain.
+                logger.exception("pipeline: worker could not process %s: %s", upload_id, exc)
+                result = None
+                await asyncio.sleep(QUEUE_POLL_SECONDS)
             finally:
                 pool["busy"] -= 1
                 _active_groups.discard(upload.group_name)
