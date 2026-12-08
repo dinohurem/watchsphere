@@ -80,7 +80,7 @@ async def test_a_repost_in_another_group_is_not_parsed_again_and_refreshes_the_o
 
     offer = Order(order_type=OrderType.SELL, brand="Patek", model="M", reference="5712/1R", ws_code="5712/1R",
                   price=2_100_000, currency="HKD", country_code="HK", user_id="admin", whatsapp_phone="+85290000001",
-                  source_text="5712/1R 2024 hkd 2.1m", created_at=t1, status=OrderStatus.EXPIRED)
+                  source_text="5712/1R 2024 hkd 2.1m", year=2024, created_at=t1, status=OrderStatus.EXPIRED)
     await offer.insert()
 
     stats = await _run(chats, "HK group B", f"[25.11.26, 14:00:00] +852 9000 0001: {msg}\n", "b")
@@ -124,7 +124,7 @@ async def test_the_same_list_in_two_groups_at_once_is_parsed_once(sdb, monkeypat
             # the offer this run creates
             await Order(order_type=OrderType.SELL, brand="Patek", model="M", reference="5712/1R",
                         ws_code="5712/1R", price=2_100_000, currency="HKD", country_code="HK", user_id="admin",
-                        whatsapp_phone="+85290000001", source_text="5712/1R 2024 hkd 2.1m",
+                        whatsapp_phone="+85290000001", source_text="5712/1R 2024 hkd 2.1m", year=2024,
                         created_at=datetime(2026, 11, 25, 10, 0), status=OrderStatus.ACTIVE).insert()
         return await real(chat_txt, media, group_name, mode, ref, admin_id)
 
