@@ -736,7 +736,8 @@ async def _find_orders_for_rows(triples: list[tuple]) -> dict[tuple, Optional[st
 
 
 async def import_rows(rows: list[dict], admin, label: str, group_name: Optional[str],
-                      *, guard: bool = False, timing: Optional[dict] = None) -> dict:
+                      *, guard: bool = False, timing: Optional[dict] = None,
+                      defer_stats: bool = False) -> dict:
     """Import generator rows through the shared order import (repost-aware).
 
     ``guard``: check each row against the dealer's text before publishing (the
@@ -760,7 +761,7 @@ async def import_rows(rows: list[dict], admin, label: str, group_name: Optional[
     try:
         return await import_order_rows(
             rows, fieldnames, record, admin, require_phone=True, dispatch_alerts=False, guard=guard,
-            timing=timing,
+            timing=timing, defer_stats=defer_stats,
         )
     except Exception as exc:
         record.status = ImportStatus.FAILED
@@ -1006,9 +1007,9 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
     lap("ai_rows")
     import_timing: dict[str, float] = {}
     auto_result = await import_rows(auto, admin, f"pipeline-{mode.lower()}-{run_id}.csv", group_name, guard=True,
-                                    timing=import_timing)
+                                    timing=import_timing, defer_stats=True)
     ai_result = await import_rows([r for r, _ in ai_rows], admin, f"pipeline-ai-{mode.lower()}-{run_id}.csv",
-                                  group_name, guard=True, timing=import_timing)
+                                  group_name, guard=True, timing=import_timing, defer_stats=True)
     lap("import")
     if timing is not None:  # where inside the import the time went (load / rows / write / recompute)
         for k, v in import_timing.items():

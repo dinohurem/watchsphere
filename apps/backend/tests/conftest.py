@@ -23,6 +23,10 @@ os.environ.setdefault("OPENAI_API_KEY", "")
 os.environ.setdefault("WHATSAPP_BRIDGE_TOKEN", "test-bridge-token")
 # Pipeline files stay in the in-memory GridFS; never Firebase Storage from a test.
 os.environ["PIPELINE_FILES_IN_FIREBASE"] = "false"
+# No per-process cache of stored WS code spellings in tests (each test has its own database).
+os.environ["ORDER_SPELLINGS_CACHE_SECONDS"] = "0"
+# The deferred market-stats recompute runs in this process in tests (no spawned child, no real Mongo).
+os.environ["MARKET_STATS_RECOMPUTE_PROCESS"] = "false"
 
 
 @pytest.fixture(scope="session")

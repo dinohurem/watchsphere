@@ -564,6 +564,145 @@ async def recompute_for(ws_codes: list[str]) -> None:
         await collection.bulk_write(ops, ordered=False)  # one round trip per chunk, not per code
 
 
+# --------------------------------------------------------------------------- #
+# Deferred recompute for the pipeline (Dec 2026)
+#
+# Every pipeline import used to recompute the stats of the codes it touched, right away: one run
+# touches 1,100-1,900 WS codes, which loaded 70-85% of the orders collection (213-258k documents) per
+# import call, twice per route, for each of the 8 workers. Now the pipeline only marks codes dirty and
+# one background task recomputes the union every MARKET_STATS_FLUSH_SECONDS. Stats lag by up to that.
+# --------------------------------------------------------------------------- #
+
+_dirty: set[str] = set()
+_flush_state: dict = {"running": False}
+
+
+def deferral_active() -> bool:
+    """True while the background flush task runs in this process (only then may imports defer)."""
+    return bool(_flush_state["running"])
+
+
+def mark_dirty(ws_codes: Iterable[str]) -> None:
+    _dirty.update(c.strip() for c in ws_codes if c and c.strip())
+
+
+def dirty_count() -> int:
+    return len(_dirty)
+
+
+def recompute_codes_sync(db, names: dict, codes: list[str], rates: dict[str, float], now: datetime) -> int:
+    """The recompute with a synchronous pymongo database (the same maths as ``recompute_for``); runs in
+    a separate process so decoding a quarter million order documents does not hold the API's GIL."""
+    orders, watches, stats = db[names["orders"]], db[names["watches"]], db[names["stats"]]
+    for i in range(0, len(codes), 200):
+        chunk = codes[i:i + 200]
+        listings: dict[str, list[Listing]] = {c: [] for c in chunk}
+        for doc in orders.find({"ws_code": {"$in": chunk}, "status": {"$ne": "held"}}, ORDER_PROJECTION):
+            l = listing_from_order(doc, rates)
+            listings.setdefault(l.ws_code, []).append(l)
+        info: dict[str, dict] = {}
+        for doc in watches.find({"ws_code": {"$in": chunk}},
+                                {"ws_code": 1, "brand": 1, "list_prices": 1, "discontinued": 1}):
+            info.setdefault(doc["ws_code"], doc)
+        ops = [UpdateOne({"ws_code": c}, {"$set": compute_stats(c, listings.get(c, []), info.get(c), rates, now)},
+                         upsert=True) for c in chunk]
+        stats.bulk_write(ops, ordered=False)
+    return len(codes)
+
+
+def _process_recompute(url: str, db_name: str, names: dict, codes: list[str], rates: dict, now: datetime) -> int:
+    from pymongo import MongoClient
+
+    client = MongoClient(url)
+    try:
+        return recompute_codes_sync(client[db_name], names, codes, rates, now)
+    finally:
+        client.close()
+
+
+_pool_state: dict = {"pool": None}
+
+
+def _recompute_pool():
+    if _pool_state["pool"] is None:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
+        _pool_state["pool"] = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+    return _pool_state["pool"]
+
+
+async def _recompute_off_loop(codes: list[str]) -> None:
+    """Recompute in a separate process (own GIL), falling back to the event loop if that fails."""
+    from app.core.config import settings
+
+    if settings.MARKET_STATS_RECOMPUTE_PROCESS:
+        import asyncio
+
+        from app.models.market_stats import WatchMarketStats
+        from app.models.order import Order
+        from app.models.watch import Watch
+
+        try:
+            rates = await load_rates()
+            names = {"orders": Order.get_motor_collection().name, "watches": Watch.get_motor_collection().name,
+                     "stats": WatchMarketStats.get_motor_collection().name}
+            await asyncio.get_running_loop().run_in_executor(
+                _recompute_pool(), _process_recompute, settings.MONGODB_URL, settings.MONGODB_DB_NAME,
+                names, codes, rates, datetime.utcnow())
+            return
+        except Exception as exc:
+            logger.warning("market_stats: recompute process failed (%s: %s); recomputing in this process",
+                           type(exc).__name__, exc)
+            pool, _pool_state["pool"] = _pool_state["pool"], None
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+    await recompute_for(codes)
+
+
+async def flush_dirty() -> int:
+    """Recompute every dirty code once. On failure the codes go back into the dirty set."""
+    if not _dirty:
+        return 0
+    codes = sorted(_dirty)
+    _dirty.clear()
+    try:
+        await _recompute_off_loop(codes)
+    except Exception as exc:
+        _dirty.update(codes)
+        logger.exception("market_stats: deferred recompute of %d code(s) failed, will retry: %s", len(codes), exc)
+        return 0
+    logger.info("market_stats: recomputed %d dirty ws_code(s)", len(codes))
+    return len(codes)
+
+
+async def stats_flush_loop() -> None:
+    """Background task of the worker: flush the dirty set every MARKET_STATS_FLUSH_SECONDS."""
+    import asyncio
+
+    from app.core.config import settings
+
+    interval = settings.MARKET_STATS_FLUSH_SECONDS
+    if interval <= 0:
+        return  # 0 = imports recompute right away, as before
+    _flush_state["running"] = True
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            await flush_dirty()
+    finally:
+        _flush_state["running"] = False
+
+
+async def shutdown_flush() -> None:
+    """Clean shutdown: stop deferring and write what is waiting."""
+    _flush_state["running"] = False
+    try:
+        await flush_dirty()
+    except Exception as exc:
+        logger.warning("market_stats: final flush failed: %s", exc)
+
+
 async def recompute_all() -> int:
     from app.models.market_stats import WatchMarketStats
     from app.models.order import Order
