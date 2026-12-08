@@ -409,6 +409,13 @@ async def _start_background_jobs():
         _asyncio.create_task(storage_loop())
     except Exception as e:
         logger.warning(f"Startup: pipeline storage loop not scheduled: {e}")
+    # Market stats of the codes the pipeline touched: one recompute every minute for all workers.
+    try:
+        import asyncio as _asyncio
+        from app.services.market_stats import stats_flush_loop
+        _asyncio.create_task(stats_flush_loop())
+    except Exception as e:
+        logger.warning(f"Startup: market stats flush not scheduled: {e}")
     # Imported offers expire 10 (WTS) / 14 (WTB) days after the dealer's last
     # post: hourly sweep, first run now.
     try:
@@ -440,13 +447,18 @@ async def _start_background_jobs():
     except Exception as e:
         logger.warning(f"Startup: thumbnail backfill not scheduled: {e}")
 
+async def _flush_market_stats():
+    from app.services.market_stats import shutdown_flush
+    await shutdown_flush()
+
+
 app = Starlette(
     routes=[
         Mount('/socket.io', app=socket_app),
         Mount('/', app=fastapi_app),
     ],
     on_startup=[startup],
-    on_shutdown=[close_mongo_connection],
+    on_shutdown=[_flush_market_stats, close_mongo_connection],
 )
 
 # Add CORS middleware to the outer Starlette app so preflight OPTIONS requests

@@ -307,4 +307,6 @@ async def test_import_loads_only_offers_of_its_ws_codes(odb, monkeypatch):
 
     monkeypatch.setattr(Order, "find", spy)
     await _run([_row(posted="21.11.26 09:00:00")])
-    assert loaded and set(loaded) <= {"126610LN"}
+    # Full documents are loaded only for the dealer + code pairs of the rows (here none: the other
+    # offer is another dealer's and is read with a projection), never for other WS codes.
+    assert set(loaded) <= {"126610LN"}

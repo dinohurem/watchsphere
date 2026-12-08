@@ -29,6 +29,7 @@ from typing import Any, Optional
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
+from beanie.odm.bulk import BulkWriter
 from pymongo import UpdateOne
 
 logger = logging.getLogger(__name__)
@@ -491,28 +492,56 @@ def image_url(image_id: Optional[str]) -> Optional[str]:
 
 async def suggest_alias(alias: Optional[str], ws_code: Optional[str], example: Optional[str]) -> None:
     """Record a spelling the AI used; an admin approves it on the approval page."""
+    await suggest_aliases([(alias, ws_code, example)])
+
+
+async def suggest_aliases(suggestions: list[tuple]) -> None:
+    """``suggest_alias`` for many (alias, ws_code, example) at once: the watches and the stored
+    suggestions are read together, the changes written together. Same outcome as calling
+    ``suggest_alias`` for each in order (a spelling used twice in the batch counts twice)."""
     from app.models.pipeline import AliasSuggestion, AliasStatus
     from app.models.watch import Watch
 
-    alias = (alias or "").strip()
-    if not alias or not ws_code or len(alias) > 80:
+    todo = []
+    for alias, ws_code, example in suggestions:
+        alias = (alias or "").strip()
+        if not alias or not ws_code or len(alias) > 80:
+            continue
+        todo.append((alias, re.sub(r'\s+', ' ', alias.lower()), ws_code, example))
+    if not todo:
         return
-    key = re.sub(r'\s+', ' ', alias.lower())
-    watch = await Watch.find_one({"ws_code": ws_code})
-    if watch and key in {a.strip().lower() for a in (watch.aliases or [])}:
-        return
-    existing = await AliasSuggestion.find_one({"alias_key": key, "ws_code": ws_code})
-    if existing:
-        if existing.status == AliasStatus.PENDING:
-            existing.hits += 1
-            if example and example not in existing.examples and len(existing.examples) < 5:
-                existing.examples.append(example[:500])
-            await existing.save()
-        return
-    await AliasSuggestion(
-        alias=alias, alias_key=key, ws_code=ws_code,
-        examples=[example[:500]] if example else [],
-    ).insert()
+    codes = sorted({t[2] for t in todo})
+    known: dict[str, set] = {}  # ws_code -> aliases of the watch with that code
+    async for w in Watch.get_motor_collection().find({"ws_code": {"$in": codes}}, {"ws_code": 1, "aliases": 1}).sort("_id", 1):
+        known.setdefault(w["ws_code"], {a.strip().lower() for a in (w.get("aliases") or [])})
+    stored: dict[tuple, Any] = {}
+    for found in await AliasSuggestion.find({"alias_key": {"$in": sorted({t[1] for t in todo})},
+                                             "ws_code": {"$in": codes}}).to_list():
+        stored.setdefault((found.alias_key, found.ws_code), found)
+    changed: dict[tuple, Any] = {}
+    created: dict[tuple, Any] = {}
+    for alias, key, ws_code, example in todo:
+        if key in known.get(ws_code, ()):
+            continue
+        existing = stored.get((key, ws_code))
+        if existing:
+            if existing.status == AliasStatus.PENDING:
+                existing.hits += 1
+                if example and example not in existing.examples and len(existing.examples) < 5:
+                    existing.examples.append(example[:500])
+                if (key, ws_code) not in created:
+                    changed[(key, ws_code)] = existing
+            continue
+        doc = AliasSuggestion(alias=alias, alias_key=key, ws_code=ws_code,
+                              examples=[example[:500]] if example else [])
+        stored[(key, ws_code)] = created[(key, ws_code)] = doc
+    if created:
+        await AliasSuggestion.insert_many(list(created.values()))
+    if changed:
+        writer = BulkWriter()
+        for doc in changed.values():
+            await doc.save(bulk_writer=writer)
+        await writer.commit()
 
 
 def _parse_ts(value) -> Optional[datetime]:
@@ -561,45 +590,77 @@ def _repost_filter(kind, data: dict) -> dict:
     return f
 
 
+async def _existing_repost_targets(kind, keys: dict[tuple, dict]) -> dict[tuple, Any]:
+    """For each repost key, the id of the newest waiting item it belongs to (what the per-row
+    ``find_one_and_update(sort created_at desc)`` used to pick), read for all keys at once."""
+    from app.models.pipeline import PipelineItem
+
+    coll = PipelineItem.get_motor_collection()
+    wanted = {}  # (text_key, mode, sender_phone, group_name) -> repost key
+    for key, f in keys.items():
+        wanted[(f["text_key"], f["mode"], f["sender_phone"], f["group_name"])] = key
+    base: dict[str, Any] = {"kind": kind.value}
+    first = next(iter(keys.values()))
+    if "status" in first:
+        base["status"] = first["status"]
+    text_keys = sorted({w[0] for w in wanted})
+    best: dict[tuple, tuple] = {}  # repost key -> (created_at, _id)
+    for i in range(0, len(text_keys), 500):
+        cursor = coll.find({**base, "text_key": {"$in": text_keys[i:i + 500]}},
+                           {"text_key": 1, "mode": 1, "sender_phone": 1, "group_name": 1, "created_at": 1})
+        async for d in cursor:
+            key = wanted.get((d.get("text_key"), d.get("mode"), d.get("sender_phone"), d.get("group_name")))
+            if key is None:
+                continue
+            at = d.get("created_at") or datetime.min
+            if key not in best or at > best[key][0]:
+                best[key] = (at, d["_id"])
+    return {key: v[1] for key, v in best.items()}
+
+
 async def _create_items(kind, rows: list[dict], mode: str, ctx: dict, media: dict, img_cache: dict,
-                        reason: Optional[str] = None, **extra) -> int:
+                        reason: Optional[str] = None, row_extras: Optional[list[dict]] = None,
+                        **extra) -> int:
     """Store review items. Returns how many rows went in (new items + reposts).
 
     A row whose text is already waiting from the same sender in the same group
     only refreshes that item (``occurrences``, ``last_seen_at``, upload/run);
     without this, hourly reposts added ~10 copies of every row per day and filled
-    the database. AI decisions are always stored: each one is its own order."""
+    the database. AI decisions are always stored: each one is its own order.
+
+    ``row_extras``: extra fields per row (same order as ``rows``). The reposts of all rows are
+    looked up with one query and refreshed with one bulk write, the new items inserted together."""
     from app.models.pipeline import PipelineItem, ReviewKind, ReviewStatus
 
     now = datetime.utcnow()
     coll = PipelineItem.get_motor_collection()
-    docs: list = []
-    pending: dict[tuple, Any] = {}  # repost key → new doc in this batch
-    count = 0
+    prepared: list[tuple] = []  # (row, meta, data, dedupe key or None)
+    repost_filters: dict[tuple, dict] = {}
     for row in rows:
         meta = row_meta(row)
         data = _item_base(row, mode, ctx)
-        count += 1
-        dedupe = kind != ReviewKind.AI_DECISION and bool(data.get("text_key"))
-        if dedupe:
+        key = None
+        if kind != ReviewKind.AI_DECISION and data.get("text_key"):
             f = _repost_filter(kind, data)
             key = tuple(sorted((k, str(v)) for k, v in f.items()))
+            repost_filters.setdefault(key, f)
+        prepared.append((row, meta, data, key))
+    targets = await _existing_repost_targets(kind, repost_filters) if repost_filters else {}
+
+    docs: list = []
+    pending: dict[tuple, Any] = {}  # repost key → new doc in this batch
+    refresh_hits: dict[tuple, list] = {}  # repost key → [rows that hit it, data of the last one]
+    count = 0
+    for n, (row, meta, data, key) in enumerate(prepared):
+        count += 1
+        if key is not None:
             if key in pending:
                 pending[key].occurrences += 1
                 continue
-            refresh: dict[str, Any] = {
-                "last_seen_at": now, "upload_id": data.get("upload_id"),
-                "run_id": data.get("run_id"), "message_at": data.get("message_at"),
-            }
-            if kind == ReviewKind.DISCARDED:
-                refresh["expires_at"] = now + timedelta(days=DISCARD_TTL_DAYS)
-            elif kind == ReviewKind.NOT_IN_DATABASE:
-                refresh["expires_at"] = not_in_database_expiry(now)
-            hit = await coll.find_one_and_update(
-                f, {"$inc": {"occurrences": 1}, "$set": refresh},
-                sort=[("created_at", -1)], projection={"_id": 1},
-            )
-            if hit:
+            if key in targets:  # waiting already: this row only refreshes that item
+                hit = refresh_hits.setdefault(key, [0, None])
+                hit[0] += 1
+                hit[1] = data
                 continue
         data["image_id"] = await _save_image(media, meta.get("image_file"), img_cache) if kind != ReviewKind.DISCARDED else None
         data["reason"] = row.get("_reason") or reason or meta.get("discard_reason") or row.get("Review Reason")
@@ -615,30 +676,68 @@ async def _create_items(kind, rows: list[dict], mode: str, ctx: dict, media: dic
             data["guessed_brand"] = row.get("Marke") or (cands[0].get("brand") if cands else None)
             data["expires_at"] = not_in_database_expiry(now)
         data.update(extra)
+        if row_extras:
+            data.update(row_extras[n])
         doc = PipelineItem(kind=kind, last_seen_at=now, **data)
         docs.append(doc)
-        if dedupe:
+        if key is not None:
             pending[key] = doc
+    if refresh_hits:
+        ops = []
+        for key, (hits, data) in refresh_hits.items():
+            refresh: dict[str, Any] = {
+                "last_seen_at": now, "upload_id": data.get("upload_id"),
+                "run_id": data.get("run_id"), "message_at": data.get("message_at"),
+            }
+            if kind == ReviewKind.DISCARDED:
+                refresh["expires_at"] = now + timedelta(days=DISCARD_TTL_DAYS)
+            elif kind == ReviewKind.NOT_IN_DATABASE:
+                refresh["expires_at"] = not_in_database_expiry(now)
+            ops.append(UpdateOne({"_id": targets[key]}, {"$inc": {"occurrences": hits}, "$set": refresh}))
+        await coll.bulk_write(ops, ordered=False)
     if docs:
         await PipelineItem.insert_many(docs)
     return count
 
 
 async def _find_order_for_row(ws_code: str, phone: str, text: str) -> Optional[str]:
+    return (await _find_orders_for_rows([(ws_code, phone, text)])).get((ws_code, phone, text))
+
+
+async def _find_orders_for_rows(triples: list[tuple]) -> dict[tuple, Optional[str]]:
+    """(ws_code, phone, source text) -> id of the order that row became, for many rows with one read.
+
+    The newest order with that text; else the dealer's most recently updated active order for the watch."""
     from app.models.order import Order
 
-    o = await Order.find_one(
-        {"ws_code": ws_code, "whatsapp_phone": phone, "source_text": text}, sort=[("created_at", -1)]
-    )
-    if o is None:
-        o = await Order.find_one(
-            {"ws_code": ws_code, "whatsapp_phone": phone, "status": "active"}, sort=[("updated_at", -1)]
+    wanted = set(triples)
+    if not wanted:
+        return {}
+    out: dict[tuple, Optional[str]] = {t: None for t in wanted}
+    codes = sorted({t[0] for t in wanted if t[0]})
+    phones = sorted({t[1] for t in wanted})
+    by_slot: dict[tuple, list[dict]] = {}
+    for i in range(0, len(codes), 200):
+        cursor = Order.get_motor_collection().find(
+            {"ws_code": {"$in": codes[i:i + 200]}, "whatsapp_phone": {"$in": phones}},
+            {"ws_code": 1, "whatsapp_phone": 1, "source_text": 1, "status": 1, "created_at": 1, "updated_at": 1},
         )
-    return str(o.id) if o else None
+        async for d in cursor:
+            by_slot.setdefault((d.get("ws_code"), d.get("whatsapp_phone")), []).append(d)
+    for ws_code, phone, text in wanted:
+        docs = by_slot.get((ws_code, phone), [])
+        same_text = [d for d in docs if d.get("source_text") == text]
+        pick = max(same_text, key=lambda d: d.get("created_at") or datetime.min) if same_text else None
+        if pick is None:
+            active = [d for d in docs if d.get("status") == "active"]
+            pick = max(active, key=lambda d: d.get("updated_at") or datetime.min) if active else None
+        out[(ws_code, phone, text)] = str(pick["_id"]) if pick else None
+    return out
 
 
 async def import_rows(rows: list[dict], admin, label: str, group_name: Optional[str],
-                      *, guard: bool = False) -> dict:
+                      *, guard: bool = False, timing: Optional[dict] = None,
+                      defer_stats: bool = False) -> dict:
     """Import generator rows through the shared order import (repost-aware).
 
     ``guard``: check each row against the dealer's text before publishing (the
@@ -662,6 +761,7 @@ async def import_rows(rows: list[dict], admin, label: str, group_name: Optional[
     try:
         return await import_order_rows(
             rows, fieldnames, record, admin, require_phone=True, dispatch_alerts=False, guard=guard,
+            timing=timing, defer_stats=defer_stats,
         )
     except Exception as exc:
         record.status = ImportStatus.FAILED
@@ -812,6 +912,17 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
     stats: dict[str, Any] = {"mode": mode}
     group_name = ctx.get("group_name")
     run_id = ctx.get("run_id")
+    timing: Optional[dict] = ctx.get("timing")  # filled by the caller's per-export timing log
+    lap_at = time.monotonic()
+
+    def lap(name: str) -> None:
+        """Time since the previous lap, added to timing["route_<mode>_<name>"]."""
+        nonlocal lap_at
+        now_ = time.monotonic()
+        if timing is not None:
+            k = f"route_{mode}_{name}"
+            timing[k] = timing.get(k, 0.0) + now_ - lap_at
+        lap_at = now_
 
     def tag(row: dict, method: str, **more) -> dict:
         r = dict(row)
@@ -873,8 +984,10 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
         review_rows_by_id[rid] = row
         review_input.append({"id": rid, "text": row_source_text(row), "candidates": meta.get("candidates") or [],
                              "mode": mode, "sender": row_phone(row)})  # mode / sender scope the verdict cache
+    lap("prep")
     decisions = await ai_review.review_rows(review_input) if review_input else {}
     _raise_if_ai_exhausted()
+    lap("ai")
 
     ai_rows: list[tuple[dict, Any]] = []
     for rid, row in review_rows_by_id.items():
@@ -891,9 +1004,16 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
             r["_reason"] = (d.reason if d else None) or row.get("Review Reason") or "AI was not sure"
             unsure_rows.append(r)
 
-    auto_result = await import_rows(auto, admin, f"pipeline-{mode.lower()}-{run_id}.csv", group_name, guard=True)
+    lap("ai_rows")
+    import_timing: dict[str, float] = {}
+    auto_result = await import_rows(auto, admin, f"pipeline-{mode.lower()}-{run_id}.csv", group_name, guard=True,
+                                    timing=import_timing, defer_stats=True)
     ai_result = await import_rows([r for r, _ in ai_rows], admin, f"pipeline-ai-{mode.lower()}-{run_id}.csv",
-                                  group_name, guard=True)
+                                  group_name, guard=True, timing=import_timing, defer_stats=True)
+    lap("import")
+    if timing is not None:  # where inside the import the time went (load / rows / write / recompute)
+        for k, v in import_timing.items():
+            timing[f"route_{mode}_import_{k}"] = timing.get(f"route_{mode}_import_{k}", 0.0) + v
 
     # AI decisions tab: one entry per AI-imported row (with the order it became).
     ai_unimported_texts = {
@@ -902,16 +1022,14 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
         + ai_result.get("no_phone_row_list", []) + ai_result.get("guard_held_row_list", [])
         + ai_result.get("guard_rejected_row_list", [])
     }
-    ai_items = 0
-    for r, d in ai_rows:
-        if (row_source_text(r), row_phone(r)) in ai_unimported_texts:
-            continue
-        order_id = await _find_order_for_row(d.ws_code, row_phone(r), row_source_text(r))
-        ai_items += await _create_items(
-            ReviewKind.AI_DECISION, [r], mode, ctx, media, img_cache,
-            ai_ws_code=d.ws_code, ai_reason=d.reason, order_id=order_id,
-        )
-        await suggest_alias(d.alias, d.ws_code, row_source_text(r))
+    ai_done = [(r, d) for r, d in ai_rows if (row_source_text(r), row_phone(r)) not in ai_unimported_texts]
+    order_ids = await _find_orders_for_rows([(d.ws_code, row_phone(r), row_source_text(r)) for r, d in ai_done])
+    ai_items = await _create_items(
+        ReviewKind.AI_DECISION, [r for r, _ in ai_done], mode, ctx, media, img_cache,
+        row_extras=[{"ai_ws_code": d.ws_code, "ai_reason": d.reason,
+                     "order_id": order_ids.get((d.ws_code, row_phone(r), row_source_text(r)))} for r, d in ai_done],
+    )
+    await suggest_aliases([(d.alias, d.ws_code, row_source_text(r)) for r, d in ai_done])
 
     # Rows the import could not publish go to a human.
     for result in (auto_result, ai_result):
@@ -955,6 +1073,7 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
     stats["discarded"] += await _create_items(
         ReviewKind.DISCARDED, no_phone, mode, ctx, media, img_cache, reason="No phone number")
     stats["new_order_ids"] = auto_result.get("new_order_ids", []) + ai_result.get("new_order_ids", [])
+    lap("items")
     return stats
 
 
@@ -1060,7 +1179,7 @@ async def _process_one(upload_id: str) -> dict:
         logger.info("pipeline: %s done in %.0fs: %s new message(s), %s parsed, %s repost(s), %s waited, "
                     "%s new order(s); %s", upload.group_name, time.monotonic() - t0, stats.get("new_messages", 0),
                     stats.get("parsed", 0), stats.get("reposts_skipped", 0), stats.get("reposts_waited", 0),
-                    stats.get("new_orders", 0), ", ".join(f"{k} {v:.0f}s" for k, v in timing.items()))
+                    stats.get("new_orders", 0), ", ".join(f"{k} {v:.0f}s" if v >= 10 else f"{k} {v:.1f}s" for k, v in timing.items()))
         upload.status = UploadStatus.DONE
         upload.stats = {k: v for k, v in stats.items() if k != "new_order_ids"}
         upload.error = None
@@ -1681,7 +1800,7 @@ async def _parse_and_route(upload, msgs: list[dict], last: Optional[datetime], a
         # move past them; wait for credit instead.
         _raise_if_ai_exhausted()
         upload.run_ids.setdefault(mode, run_id)
-        ctx = {"group_name": upload.group_name, "upload_id": str(upload.id), "run_id": run_id}
+        ctx = {"group_name": upload.group_name, "upload_id": str(upload.id), "run_id": run_id, "timing": timing}
         t = time.monotonic()
         mode_stats = await route_rows(buckets, mode, ctx, media, admin)
         timing[f"route_{mode}"] = timing.get(f"route_{mode}", 0.0) + time.monotonic() - t

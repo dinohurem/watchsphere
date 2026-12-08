@@ -2,7 +2,11 @@ from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from pydantic import BaseModel
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+
 from beanie import PydanticObjectId
+from beanie.odm.bulk import BulkWriter
+from pymongo import UpdateMany
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 from bson import ObjectId
 import logging
@@ -11,6 +15,7 @@ import zipfile
 import csv
 import io
 
+from app.core.config import settings
 from app.core.countries import country_display_name
 from app.core.deps import get_current_admin_user, get_current_user
 from app.models.user import User
@@ -423,14 +428,49 @@ def _apply_reading(order: Order, reading: dict, side: str, now: datetime) -> Non
         order.first_seen_at = posted
 
 
-async def _stored_spellings(model, query: dict, codes: set[str]) -> list[str]:
+_SPELLING_CACHE: dict = {}  # (model, query) -> (expires monotonic, all stored WS code spellings)
+
+
+async def _stored_spellings(model, query: dict, codes: set[str], *, cache_seconds: float = 0,
+                            known: tuple = ()) -> list[str]:
     """The WS codes as stored (mixed case, e.g. "126234 Blue Rom Jub") whose normalised form
     is in ``codes``. The import compares codes stripped and uppercased, so a plain ``$in`` on
-    the row values could miss an order stored with other casing."""
+    the row values could miss an order stored with other casing.
+
+    ``cache_seconds``: the distinct over the whole collection (every import ran it, twice per route) is
+    kept that long per process. New orders are stored under the catalog spelling, so ``known`` (the
+    catalog spellings of these rows, read fresh by the caller) are always included: a code that first got
+    an order after the cache was filled is still found."""
+    import json
+    import time as _time
+
     if not codes:
         return []
-    values = await model.get_motor_collection().distinct("ws_code", query)
-    return [v for v in values if isinstance(v, str) and v.strip().upper() in codes]
+    values = None
+    key = (model.__name__, json.dumps(query, sort_keys=True, default=str))
+    if cache_seconds > 0:
+        hit = _SPELLING_CACHE.get(key)
+        if hit and hit[0] > _time.monotonic():
+            values = hit[1]
+    if values is None:
+        values = await model.get_motor_collection().distinct("ws_code", query)
+        if cache_seconds > 0:
+            _SPELLING_CACHE[key] = (_time.monotonic() + cache_seconds, values)
+    out = [v for v in values if isinstance(v, str) and v.strip().upper() in codes]
+    have = set(out)
+    out.extend(k for k in known if isinstance(k, str) and k not in have)
+    return out
+
+
+def _stats_fingerprint(o) -> tuple:
+    """Everything market_stats reads from an order (``ORDER_PROJECTION`` -> ``listing_from_order`` ->
+    ``compute_stats``): if this does not change, the stats of its WS code do not either."""
+    val = lambda x: getattr(x, "value", x)
+    return (
+        val(o.order_type), (o.ws_code or "").strip(), (o.whatsapp_phone or o.user_id or "").strip(),
+        o.price, o.currency, val(o.condition), o.year, o.watch_month, o.created_at,
+        bool(o.excluded_from_median), val(o.status),
+    )
 
 
 async def import_order_rows(
@@ -442,6 +482,8 @@ async def import_order_rows(
     require_phone: bool = False,
     dispatch_alerts: bool = True,
     guard: bool = False,
+    timing: Optional[dict] = None,
+    defer_stats: bool = False,
 ) -> dict:
     """Turn generator/CSV rows into orders. Shared by the manual CSV import, the
     bridge daily-ingest and the automatic pipeline (generator spec §1).
@@ -465,8 +507,20 @@ async def import_order_rows(
     ``guard_rejected_row_list``. Returns stats plus ``new_order_ids``,
     ``refreshed_order_ids``, ``unmatched_row_list`` and ``quarantined_row_list``.
     """
+    import time as _time
+
     from app.services import fx as fx_service
     from app.services import offer_lifecycle as lifecycle
+
+    lap_at = _time.monotonic()
+
+    def lap(name: str) -> None:
+        """Seconds since the previous lap, added to ``timing[name]`` (the pipeline's per-export log)."""
+        nonlocal lap_at
+        now_ = _time.monotonic()
+        if timing is not None:
+            timing[name] = timing.get(name, 0.0) + now_ - lap_at
+        lap_at = now_
 
     fx_rates = await fx_service.load_rates()
     fieldnames = [f for f in (fieldnames or []) if not str(f).startswith("_")]
@@ -484,7 +538,9 @@ async def import_order_rows(
     } - {""}
     order_statuses = [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value, OrderStatus.HELD.value]
     watch_spellings = await _stored_spellings(Watch, {"status": "active"}, row_codes)
-    order_spellings = await _stored_spellings(Order, {"status": {"$in": order_statuses}}, row_codes)
+    order_spellings = await _stored_spellings(
+        Order, {"status": {"$in": order_statuses}}, row_codes,
+        cache_seconds=settings.ORDER_SPELLINGS_CACHE_SECONDS, known=tuple(watch_spellings))
 
     # Build cache for strict ws_code matching.
     all_watches = await Watch.find(
@@ -521,18 +577,47 @@ async def import_order_rows(
 
     # Existing offers by offer key (no price in it). Expired ones from the last
     # weeks are included so a repost brings the same offer back.
-    of_these_codes = {"ws_code": {"$in": order_spellings}}
-    existing_orders = await Order.find(
-        Order.status == OrderStatus.ACTIVE, of_these_codes,
-    ).to_list()
-    revivable = await Order.find(
-        Order.status == OrderStatus.EXPIRED,
-        Order.created_at >= now - timedelta(days=lifecycle.REVIVE_WINDOW_DAYS),
-        of_these_codes,
-    ).to_list()
+    # Only the offers of a dealer (phone) + WS code that a row names can be matched, rewritten or revived, so
+    # only those are loaded as full documents. The others are read with a projection, for the peer
+    # prices of the guard and the price check. (Loading every active/expired/held order of the touched
+    # codes as Beanie documents was the bulk of an import's CPU.)
+    row_pairs = {
+        ((r.get("WS-Code") or r.get("ws-code") or r.get("WS-code") or "").strip().upper(),
+         (r.get("Nummer") or r.get("nummer") or "").strip())
+        for r in reader
+    }
+    lite_docs = await Order.get_motor_collection().find(
+        {"ws_code": {"$in": order_spellings}, "$or": [
+            {"status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.HELD.value]}},
+            {"status": OrderStatus.EXPIRED.value,
+             "created_at": {"$gte": now - timedelta(days=lifecycle.REVIVE_WINDOW_DAYS)}},
+        ]},
+        {"status": 1, "ws_code": 1, "order_type": 1, "whatsapp_phone": 1, "user_name": 1, "user_id": 1,
+         "superseded_by": 1, "created_at": 1, "price": 1, "currency": 1, "usd_price": 1},
+    ).to_list(None)
+    lite_docs.sort(key=lambda d: d["_id"])  # a stable stand-in for the order the old queries returned
+    status_of = {d["_id"]: d.get("status") for d in lite_docs}
+
+    def _slot_pair(d: dict) -> tuple:
+        return ((d.get("ws_code") or "").strip().upper(), (d.get("whatsapp_phone") or d.get("user_name") or "").strip())
+
+    wanted_ids = [d["_id"] for d in lite_docs if not d.get("superseded_by") and _slot_pair(d) in row_pairs]
+    full_by_id: dict = {}
+    for i in range(0, len(wanted_ids), 1000):
+        for o in await Order.find({"_id": {"$in": wanted_ids[i:i + 1000]}}).to_list():
+            full_by_id[o.id] = o
+    existing_orders: list = []  # active offers of the touched codes: documents where loaded, else lite
+    for d in lite_docs:
+        if d.get("status") == OrderStatus.ACTIVE.value:
+            existing_orders.append(full_by_id.get(d["_id"]) or SimpleNamespace(
+                id=d["_id"], order_type=SimpleNamespace(value=d.get("order_type")), ws_code=d.get("ws_code"), price=d.get("price"),
+                currency=d.get("currency"), usd_price=d.get("usd_price"), whatsapp_phone=d.get("whatsapp_phone"),
+                user_id=d.get("user_id"), created_at=d.get("created_at")))
+    revivable = [full_by_id[i] for i in wanted_ids if status_of[i] == OrderStatus.EXPIRED.value]
     # Held offers (suspicious price, waiting on the Approval page): a repost refreshes them,
     # it must not create a second copy. They are no peers of anything (not in existing_orders).
-    held_orders = await Order.find(Order.status == OrderStatus.HELD, of_these_codes).to_list()
+    held_orders = [full_by_id[i] for i in wanted_ids if status_of[i] == OrderStatus.HELD.value]
+    active_slot_orders = [full_by_id[i] for i in wanted_ids if status_of[i] == OrderStatus.ACTIVE.value]
     # Offers by dealer slot (side, WS code, phone), oldest first, active ones last. Offers an
     # earlier clean-up superseded are never matched. Pending (new, not yet inserted) offers of this
     # import join their slot, so a line twice in one import is one offer.
@@ -541,7 +626,7 @@ async def import_order_rows(
     # id(offer) -> (phone, post time) of the message of this import that last wrote it
     touched_this_import: dict[int, tuple] = {}
     for eo in sorted(revivable + held_orders, key=lambda o: o.created_at or now) + sorted(
-        existing_orders, key=lambda o: o.created_at or now
+        active_slot_orders, key=lambda o: o.created_at or now
     ):
         if eo.superseded_by:
             continue
@@ -549,6 +634,8 @@ async def import_order_rows(
         eo_phone = (eo.whatsapp_phone or eo.user_name or "").strip()
         if eo_ws and eo_phone:
             existing_by_slot.setdefault((eo.order_type.value, eo_ws, eo_phone), []).append(eo)
+    # WS codes whose market stats this import changes (see _stats_fingerprint).
+    stats_codes: set[str] = set()
 
     # The dealer lines of each message of this import, per watch: an old offer whose line is
     # written again in the same message belongs to that line and is not up for another one.
@@ -565,11 +652,14 @@ async def import_order_rows(
             ), {})
             per_msg[lk] = per_msg.get(lk, 0) + 1
 
+    refresh_writer = BulkWriter()  # reposts of existing offers: written together after the row loop
+    lap("load")
     use_guard = guard and lifecycle.guard_enabled()
     reference_prices = lifecycle.reference_prices(existing_orders) if use_guard else {}
     if use_guard:
         lifecycle.set_fx(fx_rates)
 
+    lap("index")
     for row in reader:
         total_rows += 1
         # Map German headers (handle potential variations)
@@ -866,6 +956,7 @@ async def import_order_rows(
                     skipped_duplicates += 1  # the same line again in another group of the same message
                     continue
                 touched_this_import[id(existing_order)] = (dup_phone, posted)
+                stats_before = _stats_fingerprint(existing_order)
                 reading_now = dict(reading, posted=posted)
                 if existing_order.id is None:
                     # Pending offer of this import: the newer reading wins as a whole.
@@ -893,7 +984,9 @@ async def import_order_rows(
                     existing_order.status = OrderStatus.ACTIVE
                 if not existing_order.first_seen_at:
                     existing_order.first_seen_at = existing_order.created_at
-                await existing_order.save()
+                if _stats_fingerprint(existing_order) != stats_before:
+                    stats_codes.add((existing_order.ws_code or "").strip())
+                await existing_order.save(bulk_writer=refresh_writer)  # one bulk_write, not a save per repost
                 refreshed_count += 1
                 refreshed_ids.append(str(existing_order.id))
                 continue
@@ -948,6 +1041,7 @@ async def import_order_rows(
                 pending_row_index[id(new_doc)] = len(order_docs) - 1
                 touched_this_import[id(new_doc)] = (dup_phone, posted)
 
+    lap("rows")
     # Cross-record price sanity. validate_price above only knows brand minimums,
     # so a row like "HKD 103.000" among "HKD 942.000" peers, or an HKD amount
     # mislabelled USD, sails through it. Compare every priced row against the
@@ -991,8 +1085,18 @@ async def import_order_rows(
 
     quarantined_rows: list[dict] = []
     quarantined_indexes: dict[int, str] = {o.index: o.reason for o in outliers} if outliers else {}
+    # The reposts above are written before the price check below reads the active offers.
+    await refresh_writer.commit()
     # Price changes of existing offers: an outlier keeps the old price.
     price_updated_ids: list[str] = []
+    price_writer = BulkWriter()
+    from app.services import price_flags
+
+    # The active offers each price change is compared with, read once per WS code (not once per
+    # changed offer) and kept up to date as the changed offers below are rewritten.
+    recheck_pools = await price_flags.load_recheck_pools(
+        {(eo.ws_code or "").strip() for j, (eo, _u, _r) in enumerate(price_updates)
+         if n_new + j not in quarantined_indexes}, fx_rates) if price_updates else None
     for j, (eo, upd, src_row) in enumerate(price_updates):
         if n_new + j in quarantined_indexes:
             flagged_row = dict(src_row)
@@ -1003,6 +1107,7 @@ async def import_order_rows(
         posted = upd["posted"]
         if eo.created_at and posted < eo.created_at:
             continue  # a newer post of this offer was applied above
+        stats_before = _stats_fingerprint(eo)
         eo.price_history = list(eo.price_history or []) + [
             {"price": eo.price, "currency": eo.currency, "until": posted}
         ]
@@ -1015,13 +1120,14 @@ async def import_order_rows(
             eo.first_seen_at = posted
         # New price (held or active offer): the same check as a new offer; fine -> visible,
         # else held on the Approval page with the new flag.
-        from app.services import price_flags
-
-        await price_flags.recheck_held(eo, fx_rates)
-        await eo.save()
+        await price_flags.recheck_held(eo, fx_rates, pools=recheck_pools)
+        if _stats_fingerprint(eo) != stats_before:
+            stats_codes.add((eo.ws_code or "").strip())
+        await eo.save(bulk_writer=price_writer)
         refreshed_count += 1
         refreshed_ids.append(str(eo.id))
         price_updated_ids.append(str(eo.id))
+    await price_writer.commit()
     quarantined_indexes = {i: r for i, r in quarantined_indexes.items() if i < n_new}
     if quarantined_indexes:
         for i, reason in quarantined_indexes.items():
@@ -1042,8 +1148,6 @@ async def import_order_rows(
     # Hold back suspicious prices: a new offer far from the other offers of the same WS code, year
     # and condition is created with status HELD and shows up on the Approval page (tab
     # "Suspicious prices") instead of in the order book. Alerts skip it (they only send active offers).
-    from app.services import price_flags
-
     held_new = await price_flags.check_new_orders(order_docs, fx_rates) if order_docs else []
 
     # Bulk insert
@@ -1067,8 +1171,10 @@ async def import_order_rows(
         ref_counts: dict[str, int] = {}
         for o in order_docs:
             ref_counts[o.reference] = ref_counts.get(o.reference, 0) + 1
-        for ref, count in ref_counts.items():
-            await Watch.find(Watch.reference == ref).update_many({"$inc": {"order_count": count}})
+        await Watch.get_motor_collection().bulk_write(
+            [UpdateMany({"reference": ref}, {"$inc": {"order_count": count}}) for ref, count in ref_counts.items()],
+            ordered=False,
+        )
 
         if dispatch_alerts:
             await dispatch_new_listings_safe(new_order_ids, order_docs)
@@ -1103,18 +1209,21 @@ async def import_order_rows(
         )
         files_expire_at = datetime.utcnow() + timedelta(minutes=FILES_TTL_MINUTES)
 
+    lap("write")
     # Medians / counts for every touched watch (generator spec §9).
-    touched_ws = {o.ws_code for o in order_docs if o.ws_code}
-    if refreshed_ids:
-        refreshed_set = set(refreshed_ids)
-        touched_ws.update(
-            (eo.ws_code for eo in existing_orders + revivable + held_orders
-             if str(eo.id) in refreshed_set and eo.ws_code)
-        )
+    # New offers (held ones count nowhere) and the repostings/price changes above that changed something
+    # market_stats reads. A repost that only moves last_seen/updated/expires leaves the stats as they are.
+    touched_ws = {(o.ws_code or "").strip() for o in order_docs if o.ws_code and o.status != OrderStatus.HELD}
+    touched_ws |= stats_codes
+    touched_ws.discard("")
     if touched_ws:
-        from app.services.market_stats import recompute_for_safe
+        from app.services import market_stats as _ms
 
-        await recompute_for_safe(sorted(touched_ws))
+        if defer_stats and _ms.deferral_active():
+            _ms.mark_dirty(touched_ws)  # the worker's background task recomputes them, once for all imports
+        else:
+            await _ms.recompute_for_safe(sorted(touched_ws))
+    lap("recompute")
 
     # Update import record
     import_record.group_name = group_name or "CSV Import"

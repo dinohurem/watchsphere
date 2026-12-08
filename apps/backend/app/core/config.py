@@ -128,6 +128,13 @@ class Settings(BaseSettings):
     #   api    - requests only; uploads are queued in MongoDB for the worker
     #   worker - pipeline and background jobs (expiry, audits, thumbnails, storage); polls the queue
     PROCESS_ROLE: str = "all"
+    # Market stats of the codes a pipeline import touched are recomputed by one background task every
+    # this many seconds (union of all workers) instead of inside each import. 0 = inside the import.
+    MARKET_STATS_FLUSH_SECONDS: int = 60
+    # Run that recompute in a separate process (own GIL); False = in this process.
+    MARKET_STATS_RECOMPUTE_PROCESS: bool = True
+    # The WS codes stored on orders (distinct over the orders collection) are cached this long.
+    ORDER_SPELLINGS_CACHE_SECONDS: int = 120
     # Daily audit of the imported offers against their dealer lines (app/services/parser_audit.py)
     PARSER_AUDIT_ENABLED: bool = True
     PARSER_AUDIT_HOUR_UTC: int = 6
