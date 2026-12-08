@@ -88,6 +88,7 @@ def line_key(text: Optional[str]) -> str:
 
 _NUM_RE = re.compile(r"(\d[\d.,]*)\s*([kKmM\u4e07]?)(?![\d])")
 _YEAR4_RE = re.compile(r"(?<![\d.,])((?:19|20)\d{2})(?![\d])")
+_YEAR2_Y_RE = re.compile(r"(?<![\d.,])(?<!\d/)(\d{2})\s?[yY](?![a-zA-Z])")
 _YEAR2_RE = re.compile(r"(?<![\d.,])(\d{2})\s*[yY](?![a-zA-Z])|\d{1,2}\s*/\s*(\d{2})(?!\d)")
 
 
@@ -101,6 +102,22 @@ def _number_values(token: str, suffix: str) -> List[float]:
         except ValueError:
             continue
     return out
+
+
+def _written_card_year(text: str, price: Optional[float]) -> bool:
+    """Does the line write a card year that is not a price and not in the future ("2014 $1530000U",
+    "2026 usd=$670K", "22y")? Dates in the future are dropped by the parser on purpose."""
+    this_year = datetime.utcnow().year
+    for m in _YEAR4_RE.finditer(text):
+        y = int(m.group(1))
+        rest = text[m.end():m.end() + 3]
+        if re.match(r"\s?[kKmM](?![a-zA-Z])", rest) or re.match(r"[.,]\d", rest):
+            continue  # "2025.5k", "2026k": a price
+        if price and abs(y - price) < 1:
+            continue
+        if 1960 <= y <= this_year:
+            return True
+    return any(2000 + int(m.group(1)) <= this_year for m in _YEAR2_Y_RE.finditer(text))
 
 
 def reading_matches_line(price: Optional[float], year: Optional[int], text: Optional[str]) -> bool:
@@ -129,6 +146,10 @@ def reading_matches_line(price: Optional[float], year: Optional[int], text: Opti
         written = {y for y in years if 1960 <= y <= 2035}
         if written and year not in written:
             return False
+    elif _written_card_year(t, price):
+        # the offer has no year but the line writes one: an offer stored before the year was read (or while
+        # it was misread) must be read again, a repost must not keep it alive as it is
+        return False
     return True
 
 

@@ -821,7 +821,7 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
             "source_group": group_name,
             "source_run_id": run_id,
             "match_rule_id": row_meta(row).get("rule_id"),
-            "date_from_photo": bool(row.get("_date_from_photo")),
+            "date_from_photo": bool(row.get("_date_from_photo") or row_meta(row).get("date_from_photo")),
             **more,
         }
         return r

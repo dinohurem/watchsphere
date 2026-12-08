@@ -689,8 +689,17 @@ Rules added after the parser audit of 4-5 Dec 2026:
 - Vintage years `1960`-`1999` (`3970EJ 1996`, `1994y`) are read when not glued to a word.
 - The digits of a TAG Heuer style reference are no year: `CAZ2012.BA0876 26y` is 2026.
 - Price masking keeps the year in `2025 $788000hkd`, `$$483,000,2022y` and `2020, HKD ... 263000`.
+- Price masking keeps a year in front of a currency whose amount follows after `=`/`:` and a sign
+  (`New 2026 usd=$670K`, `2014 $1530000U`), a year in front of a bare payment currency when a price
+  stands earlier in the line (`EUR108,750 126506A 2025 usdt payment`), and a year followed by dots or
+  commas before the price (`complete set in 2018..10200USD`, `not used in 2005,.31200USD`).
 - A date read off the warranty card in the photo (image pass) sets `date_from_photo` on the offer,
-  so the audit does not report it as a year that is not in the text.
+  so the audit does not report it as a year that is not in the text. The flag travels in the generator
+  row's `_meta` (`_structured_row` drops every `_` key, which is why it was never stored before Dec 8).
+- A repost refreshes an offer without reading its line again only while the stored reading still
+  follows from the line (`offer_lifecycle.reading_matches_line`). An offer without a year whose line
+  writes one (not a price, not a future year) does not follow from it: the message is read again and
+  the import overwrites the offer.
 
 ### 7.3 Normalization (`normalize_month_year`)
 

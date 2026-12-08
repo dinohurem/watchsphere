@@ -310,3 +310,28 @@ async def test_route_rows_holds_rows_that_fail_the_same_line_check(route_db, mon
     new = await PipelineItem.find_one({"kind": ReviewKind.NOT_IN_DATABASE.value})
     assert new.guessed_reference == "126334CE"
     assert stats["same_line_held"] == 2
+
+
+@pytest.mark.asyncio
+async def test_route_rows_records_the_photo_flag_of_a_generator_row(route_db, monkeypatch):
+    """A row as the generator hands it over (_structured_row drops the "_" keys): the photo flag must
+    survive in _meta (Dec 8 audit: 126610LN / 126333 / 126233VI / 126000 had a card date, no flag)."""
+    from app.api.v1.endpoints import whatsapp
+    from app.models.order import Order
+    from app.models.user import User
+    from app.services import pipeline
+    from app.services import wtb_wts_service as svc
+
+    async def no_dispatch(ids, orders=None):
+        return 0
+
+    monkeypatch.setattr(whatsapp, "dispatch_new_listings_safe", no_dispatch)
+    admin = User.model_construct(email="a@b.c", name="A", role="admin")
+    admin.id = "000000000000000000000001"
+    text = "126610ln watch and card $12700 plus label"
+    raw = {k: v for k, v in _row(month_year="02/22", price="12700 USD").items() if k != "_import"}
+    structured = svc._structured_row({**raw, "_date_from_photo": True, "_original_content": text})
+    assert "_date_from_photo" not in structured
+    await pipeline.route_rows({"matched": [structured]}, "WTS", {"group_name": "G", "run_id": "r1"}, {}, admin)
+    o = await Order.find_one({"source_text": text})
+    assert o.date_from_photo is True and (o.year, o.watch_month) == (2022, 2)

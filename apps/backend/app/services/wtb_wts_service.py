@@ -2263,8 +2263,9 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
 _PRICE_SPAN_RE = re.compile(
     r'(?:hk\$|us\$|s\$|\$|€|£|¥|(?<![a-z])(?:hkd|usdt|usd|eur|gbp|chf|aed|sgd|cny|rmb|jpy)(?![a-z]))'
     r'[ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmMwW](?![a-z]))?'
-    # "2025 $788000hkd": a currency with its own amount right behind it does not belong to the number before
-    r'|(?<![A-Za-z0-9/\-.])\d[\d,.]*[ \t]?[kKmM]?[ \t]*(?:hkd|usdt|usd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy|€|£|¥|\$)(?![a-z])(?![ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmM])?(?:u|usdt|usd|hkd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy)?(?![A-Za-z0-9]))'
+    # "2025 $788000hkd", "2026 usd=$670K": a currency with its own amount right behind it (also after
+    # a ":" / "=" and a currency sign) does not belong to the number before
+    r'|(?<![A-Za-z0-9/\-.])\d[\d,.]*[ \t]?[kKmM]?[ \t]*(?:hkd|usdt|usd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy|€|£|¥|\$)(?![a-z])(?![ \t]*[:=]?[ \t]*(?:hk\$|us\$|[$€£¥])?[ \t]*\d[\d,.]*(?:[ \t]?[kKmM])?(?:u|usdt|usd|hkd|eur|euro|gbp|chf|aed|dhs|sgd|cny|rmb|jpy)?(?![A-Za-z0-9]))'
     r'|(?<![A-Za-z0-9/\-.])\d+(?:[.,]\d+)?[ \t]?[kKmM](?![a-z0-9])',
     re.IGNORECASE,
 )
@@ -3656,6 +3657,17 @@ def _read_line_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> Dat
         cy = re.fullmatch(r"([a-z]{3,4}[ \t]*:?[ \t]*)((?:19|20)\d\d)", g, re.I)
         if cy and re.search(r"\d[\d,.]*[ \t]?[kKmM]?[ \t]*$", text[:m.start()]) and not after[:1].isdigit():
             return " " * len(cy.group(1)) + cy.group(2)
+        # "complete set in 2018..10200USD", "not used in 2005,.31200USD": a year, a run of dots/commas, then the
+        # price; the amount pattern must not swallow the year into the price
+        yd = re.match(r"((?:19[6-9]|20[0-2])\d)[.,]{2,}(?=\d)", g)
+        if yd:
+            return yd.group(1) + " " * (len(g) - 4)
+        # "€108,750 126506A 2025 usdt payment": a year in front of a bare currency label, with a price already
+        # written earlier in the line (the label is the payment currency, the number is no amount)
+        yl = re.fullmatch(r"((?:19[6-9]|20[0-2])\d)[ \t]*(?:usdt|usd|hkd|eur|euro|gbp|chf|aed|sgd|cny|rmb|jpy)", g, re.I)
+        if yl and not re.match(r"[ \t]*[:=]?[ \t]*(?:hk\$|us\$|[$€£¥])?[ \t]*\d", after) and \
+                re.search(r"[$€£¥][ \t]?\d", text[:m.start()]):
+            return yl.group(1) + " " * (len(g) - 4)
         # "hkd 11/2026": the price pattern must not eat the month of a date behind the price
         if re.search(r"(?<![\d.,])(?:\d{1,2}|20[0-2]\d)$", g) and re.match(r"[/.\-]\d", after):
             return g
@@ -5510,6 +5522,8 @@ def _structured_row(row: dict) -> dict:
         "review_reason": row.get("Review Reason") or row.get("_review_reason"),
         "rule_id": row.get("_rule_id"),
         "rule_review": bool(row.get("_rule_review")),
+        # the date was read off the warranty card in the photo (the "_" keys above are dropped from the row)
+        "date_from_photo": bool(row.get("_date_from_photo")),
     }
     return out
 

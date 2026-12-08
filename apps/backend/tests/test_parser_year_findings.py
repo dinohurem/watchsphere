@@ -215,3 +215,89 @@ def test_cartier_w_reference_is_not_a_wood_card_month(line, expected):
 
     d = svc._read_line_date(line, 12, 2026)
     assert (d.year, d.month) == expected
+
+
+# --- Dec 8 audit ---------------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("line,expected", [
+    # "2026 usd=$670K": the year in front of a currency whose own amount follows after "=" and a sign
+    # was read as the price "2026 usd"
+    ("RM55-01 Black New 2026 usd=$670K", "2026"),
+    ("RM35-03 Blue 2026 usd=$420K", "2026"),
+    ("RM52-01 white ceramic blue skull 2014 $1530000U", "2014"),
+    ("🍯RM52-01 white ceramic blue skull 2014 $1530000U", "2014"),
+    ("👿RM52-01 white ceramic blue skull 2014 $1530000U", "2014"),
+    # a year before a bare payment currency, the price written earlier in the line
+    ("€108,750 126506A 2025 usdt payment. Watch available at WTA🇩🇪", "2025"),
+    ("€98,500 126506 2025 usdt payment. Watch available at WTA🇩🇪", "2025"),
+    # a year and a run of dots in front of the price
+    ("Blancpain 6126-2987-55B, 18ct rose gold, complete set in 2018..10200USD", "2018"),
+    ("The full set of inventory was not used in 2005,.31200USD", "2005"),
+    # the older audit lines stay read
+    ("🌸 26240BA Smoked yellow 2024.12 810K HKD", "12/24"),
+    ("5168G Green N1/25/825K", "01/25"),
+    ("7121/200G NOS2024 $258000", "2024"),
+    ("5167A Like new 5.2025 730.000 HKD", "05/25"),
+    ("77451OR white 50th/22y hkd650k", "2022"),
+    ("5168G blue 2025 $788000hkd", "2025"),
+    ("💕77451or blue 2025.2  640k", "02/25"),
+    # no year in the line: no year
+    ("126610ln watch and card $12700 plus label", ""),
+    ("126333 Wimb Wimbledon oyster $14200 full links plus label", ""),
+    ("126233 full set 13.6k + ship", ""),
+    ("Rolex Datejust 41 mm steel and Rose jubilee sundust dial 126331 Watch card & box 🔥, 12950€", ""),
+])
+def test_generator_dec8_lines(line, expected):
+    assert date(line) == expected
+
+
+def test_a_price_after_a_year_and_a_currency_is_still_a_price():
+    # "2025 usdt 5000": the year, then the price behind the label
+    assert date("126710 2025 usdt 5000") == "2025"
+
+
+@pytest.mark.parametrize("line,year,month", [
+    ("126610ln watch and card $12700 plus label", 2022, 2),
+    ("126233 full set 13.6k + ship", 2021, 12),
+    ("Rolex Datejust 41 mm steel and Rose jubilee sundust dial 126331 Watch card & box 🔥, 12950€", 2020, None),
+])
+def test_audit_accepts_the_year_of_a_photo_date_and_flags_it_without_the_flag(line, year, month):
+    assert year_codes(offer(line, year=year, watch_month=month)) == ["YEAR_NOT_IN_LINE"]
+    assert year_codes(offer(line, year=year, watch_month=month, date_from_photo=True)) == []
+
+
+@pytest.mark.parametrize("line", [
+    "RM52-01 white ceramic blue skull 2014 $1530000U",
+    "RM55-01 Black New 2026 usd=$670K",
+    "RM35-03 Blue 2026 usd=$420K",
+])
+def test_audit_demands_the_year_of_these_lines(line):
+    assert year_codes(offer(line)) == ["YEAR_MISSING"]
+
+
+def test_structured_row_carries_the_photo_flag_to_the_pipeline():
+    """The "_" keys of a generator row are dropped by _structured_row; the flag lived only in one of them,
+    so no offer was ever recorded with date_from_photo (Dec 8: 126610LN, 126333, 126233VI, 126000)."""
+    from app.services.pipeline import row_meta
+
+    row = {"WS-Code": "126610LN", "Monat/Jahr": "02/22", "_date_from_photo": True}
+    out = svc._structured_row(row)
+    assert "_date_from_photo" not in out and row_meta(out)["date_from_photo"] is True
+    assert row_meta(svc._structured_row({"WS-Code": "126610LN"}))["date_from_photo"] is False
+
+
+@pytest.mark.parametrize("line,price,year,keeps", [
+    # an offer stored without a year while its line writes one is not kept alive by a repost: it is read again
+    ("RM52-01 white ceramic blue skull 2014 $1530000U", 1530000, None, False),
+    ("RM55-01 Black New 2026 usd=$670K", 670000, None, False),
+    ("77451OR white 50th/22y hkd650k", 650000, None, False),
+    # ... once it has the year, or when the line writes none, the repost refreshes it
+    ("RM52-01 white ceramic blue skull 2014 $1530000U", 1530000, 2014, True),
+    ("126610ln watch and card $12700 plus label", 12700, None, True),
+    ("126710 hkd 2025k", 2025000, None, True),            # a price, not a year
+    ("6007A/000G-H049 2027 2.20M HKD", 2200000, None, True),  # a future card date is dropped on purpose
+])
+def test_repost_does_not_keep_an_offer_without_the_year_its_line_writes(line, price, year, keeps):
+    from app.services.offer_lifecycle import reading_matches_line
+
+    assert reading_matches_line(price, year, line) is keeps
