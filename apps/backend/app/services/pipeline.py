@@ -1142,21 +1142,38 @@ async def _drain_received() -> None:
     # processed 1-3 uploads at a time (Dec 2026).
     picking = asyncio.Lock()
 
+    # A worker that finds nothing to pick waits instead of leaving while another one is still busy.
+    # It used to return: when the queue ran empty, all but the worker on the longest upload left,
+    # the next hourly batch arrived before that one finished, and it then worked through every
+    # later batch alone (8 Dec 2026: 1 of 8 workers, ~20 uploads/h against ~80 arriving, 9 h behind).
+    # The drain ends only when nothing is waiting and nobody is busy.
+    pool = {"busy": 0, "done": False}
+
     async def worker() -> None:
-        while state["paused"] is None:
+        while state["paused"] is None and not pool["done"]:
             async with picking:
+                if pool["done"]:
+                    return
                 upload = await _next_upload(seen)
                 if upload is None:
-                    return
-                upload_id = str(upload.id)
-                seen.add(upload_id)
-                _active_groups.add(upload.group_name)
+                    if pool["busy"] == 0:
+                        pool["done"] = True
+                        return
+                else:
+                    upload_id = str(upload.id)
+                    seen.add(upload_id)
+                    _active_groups.add(upload.group_name)
+                    pool["busy"] += 1
+            if upload is None:
+                await asyncio.sleep(QUEUE_POLL_SECONDS)
+                continue
             try:
                 result = await process_upload(upload_id)
             except Exception as exc:  # process_upload records failures itself; this is the DB going away
                 logger.exception("pipeline: worker stopped: %s", exc)
                 return
             finally:
+                pool["busy"] -= 1
                 _active_groups.discard(upload.group_name)
             if isinstance(result, dict) and result.get("paused"):
                 state["paused"] = result["paused"]

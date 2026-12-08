@@ -335,6 +335,45 @@ async def test_workers_pick_different_uploads(upload_db, fake_processing, monkey
     assert sorted(fake_processing["order"]) == sorted(f"G{i}" for i in range(8))
 
 
+@pytest.mark.asyncio
+async def test_idle_workers_stay_for_uploads_that_arrive_while_one_is_busy(upload_db, monkeypatch):
+    """8 Dec 2026: the queue ran empty, every worker but the one on a long upload left, and that one
+    then processed each later hourly batch alone (1 of 8 workers, 9 h behind)."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PIPELINE_WORKERS", 4)
+    monkeypatch.setattr(pipeline, "QUEUE_POLL_SECONDS", 0.005)
+    seen = {"running": 0, "max_running": 0, "done": []}
+    long_started = asyncio.Event()
+
+    async def fake(upload):
+        seen["running"] += 1
+        seen["max_running"] = max(seen["max_running"], seen["running"])
+        if upload.group_name == "long":
+            long_started.set()
+            await asyncio.sleep(0.2)
+        else:
+            await asyncio.sleep(0.05)
+        seen["done"].append(upload.group_name)
+        seen["running"] -= 1
+        return {"new_messages": 0}
+
+    async def no_delete(bucket, file_id):
+        return None
+
+    monkeypatch.setattr(pipeline, "_process_claimed", fake)
+    monkeypatch.setattr(pipeline, "_delete", no_delete)
+    await _upload("long", 30)
+    pipeline.kick_processing()
+    await long_started.wait()
+    await asyncio.sleep(0.02)  # the other workers have found the queue empty by now
+    for i in range(6):  # the next hourly batch
+        await _upload(f"G{i}", 10 - i)
+    await pipeline._drain_task
+    assert seen["max_running"] == 4
+    assert sorted(seen["done"]) == sorted(["long"] + [f"G{i}" for i in range(6)])
+
+
 # --- abandoned uploads (deploy overlap, Dec 2026) ----------------------------------
 
 async def _processing(group, heartbeat_minutes_ago):
