@@ -867,7 +867,8 @@ async def route_rows(buckets: dict[str, list[dict]], mode: str, ctx: dict, media
             continue
         rid = str(i)
         review_rows_by_id[rid] = row
-        review_input.append({"id": rid, "text": row_source_text(row), "candidates": meta.get("candidates") or []})
+        review_input.append({"id": rid, "text": row_source_text(row), "candidates": meta.get("candidates") or [],
+                             "mode": mode, "sender": row_phone(row)})  # mode / sender scope the verdict cache
     decisions = await ai_review.review_rows(review_input) if review_input else {}
     _raise_if_ai_exhausted()
 
@@ -1786,6 +1787,7 @@ async def send_daily_report() -> dict:
     from app.core.config import settings
     from app.models.pipeline import PipelineReportState
     from app.models.user import User, UserRole
+    from app.services import ai_budget
     from app.services.email import email_service
 
     state = await PipelineReportState.find_one({"key": "daily"})
@@ -1802,6 +1804,8 @@ async def send_daily_report() -> dict:
         f"Alias suggestions waiting: {report['alias_pending']}",
         f"Not in database: {report['not_in_database']}",
         f"Discarded automatically: {report['discarded']}",
+        f"AI spend: ${await ai_budget.spend_for((now - timedelta(days=1)).strftime('%Y-%m-%d')):.2f} yesterday, "
+        f"${await ai_budget.spend_for(now.strftime('%Y-%m-%d')):.2f} today (UTC)",
     ]
     text = "WatchSphere daily pipeline report\n\n" + "\n".join(lines) + f"\n\nApproval page: {link}\n"
     html_body = (

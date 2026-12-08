@@ -295,6 +295,9 @@ async def _vision_call(client, prompt: str, images: list[str],
     }
     if not _is_reasoning_model(settings.OPENAI_VISION_MODEL):
         kwargs["temperature"] = 0.1
+    from app.services import ai_budget
+    if not await ai_budget.allowed():
+        return None  # same as an unreadable photo: the row stays where it was
     try:
         response = await client.chat.completions.create(**kwargs)
     except Exception as e:
@@ -302,6 +305,7 @@ async def _vision_call(client, prompt: str, images: list[str],
         from app.services import ai_credit
         ai_credit.check("openai", e)
         return None
+    await ai_budget.record(settings.OPENAI_VISION_MODEL, getattr(response, "usage", None))
 
     choice = response.choices[0]
     content = choice.message.content or ""

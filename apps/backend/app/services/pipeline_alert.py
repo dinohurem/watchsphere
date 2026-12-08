@@ -126,23 +126,24 @@ def alert_lines(status: dict[str, Any]) -> list[str]:
     return lines
 
 
-async def _send(lines: list[str]) -> int:
+async def _send(lines: list[str], title: str = "The WatchSphere pipeline is stuck",
+                subject: str = "WatchSphere – pipeline stalled") -> int:
     from app.core.config import settings
     from app.models.user import User, UserRole
     from app.services.email import email_service
     from app.services.pipeline import report_recipients
 
     link = f"{settings.WEB_APP_URL.rstrip('/')}/admin/approval"
-    text = "WatchSphere: the pipeline is stuck\n\n" + "\n".join(lines) + f"\n\n{link}\n"
+    text = f"{title}\n\n" + "\n".join(lines) + f"\n\n{link}\n"
     html = email_service._get_email_template(
-        "<h2 style=\"margin:0 0 16px\">The WatchSphere pipeline is stuck</h2><ul>"
+        f"<h2 style=\"margin:0 0 16px\">{title}</h2><ul>"
         + "".join(f"<li>{line}</li>" for line in lines)
         + "</ul>"
     )
     admins = await User.find({"role": UserRole.ADMIN.value}).to_list()
     sent = 0
     for email in report_recipients([a.email for a in admins], settings.PIPELINE_REPORT_EXTRA_RECIPIENTS):
-        if await email_service._send_email(email, "WatchSphere – pipeline stalled", html, text):
+        if await email_service._send_email(email, subject, html, text):
             sent += 1
     return sent
 
