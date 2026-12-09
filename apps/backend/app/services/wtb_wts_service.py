@@ -3402,9 +3402,36 @@ _NOT_REF_TOKEN_RE = re.compile(
     r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*[/.\-]?\d{2,4}|\d{1,3}(?:st|nd|rd|th)\d{0,4})$", re.I)
 
 
+# A word glued to an amount by a full stop ('full set.11700USD', 'base film.6300USD') is a sentence end, not a
+# reference: split before matching (Dec 2026: such continuation lines were dropped as another watch's line, and
+# the listing lost its year and price).
+_WORD_DOT_AMOUNT_RE = re.compile(r"(?<![\w.])([A-Za-z]{2,})\.(?=\d)")
+
+
+# Dates and quantities glued to words: '2023fullset', '2026/N12', '2015-18naked', 'Used12/2019', 'N11X2' (month 11,
+# two pieces). Once a year (1950-2049) and an N/W month are taken out, fewer than three digits are left: no
+# reference (Dec 2026: such a line under the watch was dropped as another watch's line, with its price and year).
+_YEAR_IN_TOKEN_RE = re.compile(r"(?<!\d)(?:19[5-9]\d|20[0-4]\d)(?!\d)")
+_MONTH_IN_TOKEN_RE = re.compile(r"(?<![a-z])[nw]\d{1,2}(?!\d)", re.I)
+
+
+def _date_or_quantity_token(token: str) -> bool:
+    if re.match(r"[A-Za-z]{1,2}(?:19|20)\d\d", token):
+        return False          # 'IW2020A': a short letter prefix in front of the digits is a reference
+    rest = _MONTH_IN_TOKEN_RE.sub(" ", _YEAR_IN_TOKEN_RE.sub(" ", token))
+    if sum(c.isdigit() for c in rest) >= 3:
+        return False
+    return rest != token or bool(re.fullmatch(r"[nw]\d{1,2}x\d{1,2}", token, re.I))
+
+
 def _has_reflike_token(line: str) -> bool:
-    return any(not _NOT_REF_TOKEN_RE.match(m.group(0).strip("./-"))
-               for m in _REFLIKE_RE.finditer(_normalize_hyphens(_clean_text(line))))
+    text = _WORD_DOT_AMOUNT_RE.sub(r"\1. ", _normalize_hyphens(_clean_text(line)))
+    for m in _REFLIKE_RE.finditer(text):
+        token = m.group(0).strip("./-")
+        if _NOT_REF_TOKEN_RE.match(token) or _date_or_quantity_token(token):
+            continue
+        return True
+    return False
 
 
 _BARE_REF_NUMBER_RE = re.compile(r"(?<![\w.,$/\-])(?:\d{5,8}[A-Za-z]{0,3}|\d{2,3}\.\d{3}|(?!(?:19[5-9]|20[0-4])\d)\d{3,4}(?!\w))(?![\w.,/\-]*\d)(?![kKmM]\b)")
