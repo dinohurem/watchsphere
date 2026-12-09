@@ -33,6 +33,8 @@ _BUDGET = re.compile(r"\b(?:target(?:\s+price)?|budget|max(?:imum)?|up\s+to|can\
 _FIRM = re.compile(r"(?<![A-Za-z])(?:sold\s+orders?|co[nm]f(?:ir|ri)m(?:ed)?\s+(?:the\s+)?orders?|(?:strong|serious)\s+call|can\s+confirm)(?![A-Za-z])", re.I)
 
 
+_NOT_REQUIRED = re.compile(r"\W{0,4}(?:any|optional|either|not\s+(?:required|needed|necessary)|no\s+need|doesn'?t\s+matter)\b", re.I)
+
 def _own_header(line: str, message: str) -> str:
     """The header lines that stand directly above this line's block: in a post with several lists
     ("sold order" list, then "looking for new or used" list) every line belongs to the nearest header above it."""
@@ -153,7 +155,10 @@ def parse_wtb_line(line: str, message: str = "", sender_country: Optional[str] =
             year_from = min(hy)
             year_to = max(hy) if len(set(hy)) > 1 else None
     text_all = l + " " + (hdr or "")
-    full_set = bool(re.search(r"\b(?:full\s*set|fullset|complete\s+set|box\s*(?:&|and|\+)\s*papers?|b\s?&\s?p|keep\s+card|with\s+(?:card|papers?))\b", text_all, re.I))
+    # "Box & Papers: Any" / "full set optional" is no requirement
+    full_set = any(
+        not _NOT_REQUIRED.match(text_all[m.end():])
+        for m in re.finditer(r"\b(?:full\s*set|fullset|complete\s+set|box\s*(?:&|and|\+)\s*papers?|b\s?&\s?p|keep\s+card|with\s+(?:card|papers?))\b", text_all, re.I))
     watch_only_ok = bool(re.search(r"\b(?:naked|watch\s+only|only\s+watch|no\s+papers?)\b", text_all, re.I))
 
     # price: only with a budget word, a currency or k/m

@@ -34,6 +34,8 @@ _N_YEAR_RE = re.compile(r"(?<![a-z0-9])([nw])\s?(0?[1-9]|1[0-2])\s?(?:[/.]\s?(" 
                         + _YEAR4 + r"|2\d))(?!\d)" + _NOT_PRICE)
 # year glued in front of the N-month: 2025N12, 2025 n12
 _YEAR_N_RE = re.compile(r"(?<![0-9])(" + _YEAR4 + r")\s?([nw])\s?(0?[1-9]|1[0-2])(?![0-9])")
+# two-digit year glued in front of the N-month: "26n11" (N11 2026), only a card year of this decade
+_YY_N_RE = re.compile(r"(?<![0-9a-z.,/\-])(2[3-7])([nw])(0?[1-9]|1[0-2])(?![0-9a-z])")
 # 10N, 10n (month before the N); N10 / /N11/ (N before the month)
 _MONTH_N_RE = re.compile(r"(?<![a-z0-9/.\-])(0?[1-9]|1[0-2])([nw])(?![a-z0-9])")
 # not a Cartier-style reference: W2SA0009, W4PN0016 (letters then digits right after the "month")
@@ -44,9 +46,10 @@ _YEAR_FIRST_RE = re.compile(r"(?<![0-9a-z/.\-])(" + _YEAR4 + r")[/\-.](0?[1-9]|1
 # Nov-2026, Nov2026, November 26
 _MONTH_NAME_RE = re.compile(r"(?<![a-z])(" + _MONTH_NAME + r")[\s.\-/]*(" + _YEAR4 + r"|\d{2})(?![0-9])" + _NOT_PRICE)
 # 11/2026, 11.2026, 11-2026 (4-digit year)
-_MM_YYYY_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])\s?[/.\-]\s?(" + _YEAR4 + r")(?![0-9])")
+# (not the tail of a day/month/year written with spaces: "02/ 12 / 2026" is a post date, not 12/2026)
+_MM_YYYY_RE = re.compile(r"(?<![0-9a-z/.\-])(?<![0-9][/.\-]\s)(0?[1-9]|1[0-2])\s?[/.\-]\s?(" + _YEAR4 + r")(?![0-9])")
 # 12/25y, 06/23y, 09/25 (2-digit year; "y" suffix makes it certain)
-_MM_YY_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])\s?/\s?(\d{2})(?:y|yr|year|new|nos|used|fs|fullset)?(?![0-9a-z])")
+_MM_YY_RE = re.compile(r"(?<![0-9a-z/.\-])(?<![0-9][/.\-]\s)(0?[1-9]|1[0-2])\s?/\s?(\d{2})(?:y|yr|year|new|nos|used|fs|fullset)?(?![0-9a-z])")
 # 09-26, 07-26 (hyphen: only a plausible card year, so that "5-10" or "12-14" stay what they are)
 _MM_YY_DASH_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])-(2[2-7])(?:y|yr|year|new|nos|used|fs)?(?![0-9a-z\-])")
 # written years: 2013used, 2021New, 50TH2022, 2022yaer, 2021yr, 2026Y. Not the digits of a TAG Heuer
@@ -63,6 +66,11 @@ _UNTIL_DATE_RE = re.compile(
     r"\b(?:till|until|untill|valid\s+(?:to|till|until)|expires?|expiry|exp\.?)\s*[:.]?\s*"
     r"(?:" + _MONTH_NAME + r"[\s.\-/]*)?(?:(?:0?[1-9]|1[0-2])\s?[/.\-]\s?)?(?:" + _YEAR4 + r"|\d{2})"
     r"(?:\s?(?:y|yr|year))?(?:[\s.\-/]*" + _MONTH_NAME + r")?(?![0-9])")
+
+
+# day / month / year with a four-digit year, any of / . - and optional spaces: a post date, never the card date
+_FULL_DATE_RE = re.compile(
+    r"(?<![0-9a-z/.\-])(?:0?[1-9]|[12]\d|3[01])\s?[/.\-]\s?(?:0?[1-9]|1[0-2])\s?[/.\-]\s?" + _YEAR4 + r"(?![0-9])")
 
 
 @dataclass
@@ -114,6 +122,7 @@ def _written_year(low: str) -> Optional[int]:
 def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
     """Year and month of a line (prices already masked by the caller)."""
     low = _UNTIL_DATE_RE.sub(" ", (text or "").lower())
+    low = _FULL_DATE_RE.sub(" ", low)       # a post date ("02/12/2026", "02/ 12 / 2026") is no card date
     month: Optional[int] = None
     kind: Optional[str] = None
     comp_year: Optional[int] = None
@@ -125,6 +134,7 @@ def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
     for rx, build in (
         (_N_YEAR_RE, lambda m: (int(m.group(2)), m.group(1), _yr(m.group(3) or m.group(4)))),
         (_YEAR_N_RE, lambda m: (int(m.group(3)), m.group(2), int(m.group(1)))),
+        (_YY_N_RE, lambda m: (int(m.group(3)), m.group(2), 2000 + int(m.group(1)))),
         (_YEAR_FIRST_RE, lambda m: (int(m.group(2)), "d", int(m.group(1)))),
         (_MONTH_NAME_RE, lambda m: (_MONTHS[m.group(1)[:4] if m.group(1).startswith("sept") else m.group(1)[:3]], "d",
                                     _yr(m.group(2)))),

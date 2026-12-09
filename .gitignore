@@ -248,3 +248,6 @@ payments.md
 *.mobileprovision
 google-service-account.json
 service-account*.json
+
+# Golden parser corpus: production data, kept out of git (see tests/test_golden_corpus.py)
+apps/backend/tests/fixtures/golden/
