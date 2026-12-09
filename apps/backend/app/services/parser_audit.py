@@ -10,7 +10,14 @@ repeated here. Each check is conservative: when the line is ambiguous it does no
 
 Finding codes: PRICE_NOT_IN_LINE, YEAR_NOT_IN_LINE, YEAR_MISSING, WRONG_BLOCK,
 DISCOUNT_WITHOUT_PERCENT, DISCOUNT_FROM_LINKS, CONDITION_INVALID, DUPLICATE_LINE,
-WTB_FROM_SALE_LINE.
+WTB_FROM_SALE_LINE, DISCOUNT_BARE_MINUS, SOURCE_WITHOUT_PRICE and the per-line codes YEAR_FROM_NEIGHBOR_LINE,
+MONTH_NOT_IN_LINE, MONTH_FROM_NEIGHBOR_LINE, PRICE_FROM_NEIGHBOR_LINE, PRICE_MAGNITUDE, CURRENCY_MISMATCH,
+CONDITION_CONTRADICTS_LINE.
+
+Per-line attribution: a source text of several lines is a whole dealer message with one offer per watch
+line. Year, month, price, currency and condition are read from the offer's own block (the line that
+carries its reference plus the continuation lines below it up to the next watch line or an empty line),
+never from "anywhere in the text". See ``own_block``.
 """
 from __future__ import annotations
 
@@ -30,6 +37,10 @@ CODES = [
     "PRICE_NOT_IN_LINE", "YEAR_NOT_IN_LINE", "YEAR_MISSING", "WRONG_BLOCK",
     "DISCOUNT_WITHOUT_PERCENT", "DISCOUNT_FROM_LINKS", "CONDITION_INVALID", "DUPLICATE_LINE",
     "WTB_FROM_SALE_LINE", "DISCOUNT_BARE_MINUS", "SOURCE_WITHOUT_PRICE",
+    # per-line attribution (9 Dec 2026): a value that belongs to another watch's line of the same message,
+    # or contradicts the offer's own line
+    "YEAR_FROM_NEIGHBOR_LINE", "MONTH_NOT_IN_LINE", "MONTH_FROM_NEIGHBOR_LINE", "PRICE_FROM_NEIGHBOR_LINE",
+    "PRICE_MAGNITUDE", "CURRENCY_MISMATCH", "CONDITION_CONTRADICTS_LINE",
 ]
 # Counted and stored, but not emailed: too ambiguous or too many to be a daily alert.
 # Stored in the report but not emailed. PRICE_NOT_IN_LINE and WRONG_BLOCK stay here until their
@@ -44,7 +55,8 @@ VALID_CONDITIONS = {"Unworn", "Used", None}
 # --------------------------------------------------------------------------- #
 # Reading numbers and years from a raw line (independent of the generator's parser)
 
-_NUM_RE = re.compile(r"(\d[\d.,]*)(?:([kKmM万])(?!a[ry]\b))?")
+# suffixes: 192k, 1.86m, "1.65 m" / "1.58 mhkd" (spaced m), 万 and "61w人民币" (w = 10,000 yuan)
+_NUM_RE = re.compile(r"(\d[\d.,]*)(?:([kK万]|\s?[mM](?![a-zA-Z])|\s?[mM](?=(?:hkd|usd|eur|aed|cny|chf|il))|[wW](?=\s*(?:人民币|rmb|cny)))(?!a[ry]\b))?", re.I)
 _CURRENCY_BEFORE = re.compile(r"(?:hk\$|hkd|usdt|usd|eur|aed|chf|gbp|cny|rmb|sgd|jpy|[$€£¥])\s*$", re.I)
 _YEAR4 = re.compile(r"(?<![A-Za-z0-9$€£¥])(?<!\d[.,])((?:19|20)\d{2})(?![\d]|\s*[kKmM](?![a-zA-Z])|[.,]\d)"
                     r"|(?<![\d])((?:19|20)\d{2})[yY](?![A-Za-z])"
@@ -77,11 +89,19 @@ _REMARK_PCT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%\s*retail", re.I)
 
 def number_values(token: str, suffix: Optional[str]) -> list[float]:
     """Every plausible value of a written number: 192k, 1.86m, 105.000, 126,500, 2,100,000.00."""
-    mult = {"k": 1e3, "m": 1e6, "万": 1e4}.get((suffix or "").lower(), 1.0)
+    mult = {"k": 1e3, "m": 1e6, "万": 1e4, "w": 1e4}.get((suffix or "").strip().lower(), 1.0)
     token = token.rstrip(".,")
+    variants = [token, token.replace(",", ""), token.replace(".", "").replace(",", ""), token.replace(",", ".")]
+    # numbers glued to their neighbours: "2001..17000", "n8,210000", "$715,000,2022y"
+    if ".." in token:
+        variants.extend(p for p in token.split("..") if p)
+    parts = token.split(",")
+    if len(parts) > 1 and len(parts[-1]) != 3:
+        variants.append(parts[-1])
+        variants.append(",".join(parts[:-1]))
+        variants.append("".join(parts[:-1]))
     out: list[float] = []
-    for variant in (token, token.replace(",", ""), token.replace(".", "").replace(",", ""),
-                    token.replace(",", ".")):
+    for variant in variants:
         try:
             out.append(float(variant) * mult)
         except ValueError:
@@ -307,6 +327,11 @@ def check_price(order: dict, text: str, lines: list[str]) -> list[dict]:
         # the price was on another line of the message and source_text does not hold it: nothing to compare
         return [_finding("SOURCE_WITHOUT_PRICE", order,
                          f"stored price {price:,.0f} {order.get('currency') or ''}, the stored text has no price", _best_line(order, lines))]
+    mag = magnitude_error(price, text)
+    if mag:
+        return [_finding("PRICE_MAGNITUDE", order,
+                         f"stored price {price:,.0f}, the line writes {mag[0]:,.0f}: off by a factor {mag[1]:g} (k/m dropped or added)",
+                         _best_line(order, lines))]
     return [_finding("PRICE_NOT_IN_LINE", order,
                      f"stored price {price:,.0f} {order.get('currency') or ''} is not written in the line", _best_line(order, lines))]
 
@@ -322,6 +347,9 @@ def check_year(order: dict, text: str, lines: list[str]) -> list[dict]:
     multi = len([ln for ln in lines if ln.strip()]) > 1
     year = order.get("year")
     if year:
+        # a multi-line text with the offer's reference on a line is judged per block by check_year_block
+        if multi and own_block(order, lines):
+            return []
         # written in another spelling the strict readers skip ("Used2019", "y2025", "03.2025")
         if year_anywhere(year, text):
             return []
@@ -413,7 +441,7 @@ def check_block(order: dict, text: str, lines: list[str]) -> list[dict]:
     # the watch line above, inside the block (an empty line ends it)
     j = i - 1
     while j >= 0 and lines[j].strip():
-        if ref_tokens(lines[j]):
+        if watch_tokens(lines[j]):  # not a date, a stock id ("🔖 17554") or a "388000 USDT" price line
             if mentions_ref(lines[j], refs):
                 return []
             return [_finding("WRONG_BLOCK", order,
@@ -500,7 +528,301 @@ def mentions_ref_token(line: str, token: str) -> bool:
     return any(t.rstrip(".,") in rt and rt != t.rstrip(".,") for rt in ref_tokens(line))
 
 
-CHECKS = (check_price, check_year, check_block, check_discount, check_condition, check_wtb_from_sale)
+# --------------------------------------------------------------------------- #
+# Per-line attribution: the offer's own block of a multi-line message
+
+def _nonempty(lines: list[str]) -> int:
+    return len([ln for ln in lines if ln.strip()])
+
+
+# dates, N-months and prices that look like a reference ("2026-12-09", "N12-2026", "2026/n9", "$140000-31%",
+# "538.000hk") and must not start a new watch block
+_NOISE = re.compile(
+    r"(?:19|20)\d{2}[A-Za-z]?\s*[-/.]\s*[A-Za-z0-9]{1,5}|[nNwW]\d{1,2}\s*[-/.]\s*\d{2,4}|\d{1,2}\s*[-/.]\s*(?:19|20)\d{2}"
+    r"|(?:hk)?[$€£¥]\s*\d[\d.,]*[kKmM]?(?:\s*-\s*\d+(?:\.\d+)?%?)?"
+    r"|\d[\d.,]*\s*(?:hkd|hk|usdt|usd|aed|eur|euro|chf|gbp|rmb|cny)(?![A-Za-z])|\d[\d.,]*\s*[$€£¥](?!\s*\d)", re.I)
+_WEAK_REF = re.compile(r"^\d{3}\.\d{3}$")
+_YEAR_WORD = re.compile(r"^(?:19|20)\d{2}[A-Za-z]+$")  # "2017Watch", "2024Y"
+
+
+def watch_tokens(line: str) -> list[str]:
+    """Reference tokens that mark a watch line: not dates, N-months, prices or a bare 'ddd.ddd' (a thousands
+    price as often as a Cartier/Omega reference, so it never splits a block on its own)."""
+    cleaned = _NOISE.sub(" ", line or "")
+    toks = [t for t in ref_tokens(cleaned) if not _WEAK_REF.match(t) and not _YEAR_WORD.match(t)]
+    # a line that is only a number ("🔖 17544", a stock id) is not a watch line of its own
+    if toks and all(t.isdigit() for t in toks):
+        rest = cleaned
+        for t in toks:
+            rest = rest.replace(t, " ")
+        if not re.search(r"[A-Za-z一-鿿]", rest):
+            return []
+    return toks
+
+
+def line_owners(lines: list[str], refs: set[str]) -> list[int]:
+    """For every line the index of the watch line that owns it: -1 for a header (before the first watch
+    line) or a line after an empty line. A watch line is a line with a reference-like token (or the offer's
+    own reference); the lines under it up to the next watch line or empty line belong to it (a year, a
+    price or a condition on the next line is the same offer)."""
+    owners: list[int] = []
+    current = -1
+    for i, ln in enumerate(lines):
+        if not ln.strip():
+            current = -1
+            owners.append(-1)
+            continue
+        if watch_tokens(ln) or (refs and mentions_ref(ln, refs)):
+            current = i
+        owners.append(current)
+    return owners
+
+
+def own_block(order: dict, lines: list[str]) -> Optional[tuple[list[int], list[int], list[int]]]:
+    """(own line indexes, sibling indexes, neutral indexes) of the offer in a multi-line text, or None when
+    the offer cannot be placed (its reference is not written, e.g. the dealer wrote an alias).
+
+    own = the watch line(s) that mention the offer's reference and their continuation lines;
+    sibling = the blocks of other watch lines; neutral = headers and lines after an empty line."""
+    refs = own_refs(order)
+    if not refs or _nonempty(lines) < 2:
+        return None
+    owners = line_owners(lines, refs)
+    heads = {i for i, ln in enumerate(lines) if ln.strip() and mentions_ref(ln, refs)}
+    if not heads:
+        return None
+    own, sibling, neutral = [], [], []
+    for i, o in enumerate(owners):
+        if not lines[i].strip():
+            continue
+        if o == -1:
+            neutral.append(i)
+        elif o in heads:
+            own.append(i)
+        else:
+            sibling.append(i)
+    return own, sibling, neutral
+
+
+_MONTHS = {m: n for n, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+_YEAR_SLASH_MONTH = re.compile(r"(?<![\d.,/])(?:19|20)\d{2}\s*[/.\-]\s*(1[0-2]|0?[1-9])(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
+
+
+# "W10/W11", "N1/N10" (alternatives), but not "N8/26" (month/year, read by _MONTH_YEAR) or "N6/84k" (month/price)
+_NMONTH_LIST = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d])(?!\s*/\s*\d{1,4}(?![\d]|\s*[kKmM]))")
+_MONTH_DASH_YEAR = re.compile(r"(?<![\d/.,-])(1[0-2]|0?[1-9])\s*-\s*(?:19|20)\d{2}(?!\d)")
+
+
+def written_months(text: str) -> set[int]:
+    """Explicit months in the text: N8, W11, N8/26, 11/2020, 2026/11, 2025.7, Sep-25."""
+    out: set[int] = set()
+    for m in _NMONTH_LIST.finditer(text or ""):
+        out.add(int(m.group(1)))
+    for m in _MONTH_DASH_YEAR.finditer(text or ""):
+        out.add(int(m.group(1)))
+    for m in _MONTH_YEAR.finditer(text or ""):
+        out.add(int(m.group(1)))
+    for m in _YEAR_DOT_MONTH.finditer(text or ""):
+        out.add(int(m.group(2)))
+    for m in _YEAR_SLASH_MONTH.finditer(text or ""):
+        out.add(int(m.group(1)))
+    for m in _MONTH_NAME_YEAR.finditer(text or ""):
+        out.add(_MONTHS[m.group(0)[:3].lower()])
+    return out
+
+
+def _join(lines: list[str], idx: list[int]) -> str:
+    return "\n".join(lines[i] for i in idx)
+
+
+def _has_year(year: int, text: str) -> bool:
+    return year_anywhere(year, text) or year in written_years(text)
+
+
+def check_year_block(order: dict, text: str, lines: list[str]) -> list[dict]:
+    """The stored year must be written in the offer's own block. A year that only appears in the block of
+    another watch line is a neighbouring line's year (YEAR_FROM_NEIGHBOR_LINE); a year the own block
+    contradicts is YEAR_NOT_IN_LINE. A year on a header or on a line after an empty line is fine."""
+    year = order.get("year")
+    if not year:
+        return []
+    placed = own_block(order, lines)
+    if not placed:
+        return []
+    own, sibling, neutral = placed
+    own_text, neutral_text, other = _join(lines, own), _join(lines, neutral), _join(lines, sibling)
+    shown = lines[own[0]].strip()
+    if _has_year(year, own_text) or _has_year(year, neutral_text):
+        return []
+    own_years = written_years(own_text)
+    if own_years:
+        return [_finding("YEAR_NOT_IN_LINE", order, f"offer year {year}, the line says {sorted(own_years)}", shown)]
+    # no year on the own block: a month (N11) or a "new" piece takes the current or last year, not the neighbour's
+    ref = _ref_year(order)
+    if year in (ref, ref - 1) and (written_months(own_text) or _NEW_WORD.search(own_text)):
+        return []
+    for i in sibling:
+        if _has_year(year, lines[i]):
+            return [_finding("YEAR_FROM_NEIGHBOR_LINE", order,
+                             f"offer year {year} is not on its own line, it is on another watch's line '{lines[i].strip()[:80]}'", shown)]
+    return []
+
+
+def check_month(order: dict, text: str, lines: list[str]) -> list[dict]:
+    """watch_month against the month written on the offer's own block (N8, 11/2020, Sep-25 ...)."""
+    month = order.get("watch_month")
+    if not month:
+        return []
+    if _nonempty(lines) < 2:
+        own_text, shown, neutral_text, other = text, text.strip(), "", ""
+    else:
+        placed = own_block(order, lines)
+        if not placed:
+            return []
+        own, sibling, neutral = placed
+        own_text, shown = _join(lines, own), lines[own[0]].strip()
+        neutral_text, other = _join(lines, neutral), _join(lines, sibling)
+    own_months = written_months(own_text)
+    if own_months:
+        if month in own_months or month in written_months(neutral_text):
+            return []
+        return [_finding("MONTH_NOT_IN_LINE", order, f"offer month {month}, the line says {sorted(own_months)}", shown)]
+    if month in written_months(other) and month not in written_months(neutral_text):
+        return [_finding("MONTH_FROM_NEIGHBOR_LINE", order,
+                         f"offer month {month} is not on its own line, it is on another watch's line", shown)]
+    return []
+
+
+def _price_like(line: str) -> list[float]:
+    """Numbers in the line that could be a price (not a reference, year or N-month)."""
+    cleaned = _LABELLED_ID.sub(" ", line or "")
+    for tok in ref_tokens(cleaned):
+        cleaned = cleaned.replace(tok, " ")
+    cleaned = re.sub(r"(?<![A-Za-z0-9])[A-Za-z]{1,4}\d{4,}\w*", " ", cleaned)  # W6920046, WSSA0096: a reference
+    cleaned = _YEAR4.sub(" ", cleaned)
+    cleaned = _YEAR2_Y.sub(" ", cleaned)
+    cleaned = _MONTH_YEAR.sub(" ", cleaned)
+    cleaned = _NMONTH.sub(" ", cleaned)
+    return [v for _t, v, marked in line_numbers(cleaned) if v >= 1000 or (marked and v >= 100)]
+
+
+def check_price_block(order: dict, text: str, lines: list[str]) -> list[dict]:
+    """The stored price must be on the offer's own block. When that block carries a price of its own but
+    the stored price is the one of another watch's line, the price came from the neighbouring line."""
+    price = order.get("price")
+    if not price or _nonempty(lines) < 2:
+        return []
+    placed = own_block(order, lines)
+    if not placed:
+        return []
+    own, sibling, neutral = placed
+    own_text = _join(lines, own)
+    if any(price_in_line(price, lines[i]) for i in own) or any(price_in_line(price, lines[i]) for i in neutral):
+        return []
+    if not _price_like(own_text):
+        return []  # the own block has no price: WRONG_BLOCK / SOURCE_WITHOUT_PRICE judge that
+    if percents_in(text) or deductions(text):
+        return []  # a discount may have produced the stored price
+    for i in sibling:
+        if price_in_line(price, lines[i]):
+            return [_finding("PRICE_FROM_NEIGHBOR_LINE", order,
+                             f"stored price {price:,.0f} is on another watch's line '{lines[i].strip()[:80]}', "
+                             f"its own line writes {sorted(set(_price_like(own_text)))[:3]}", lines[own[0]].strip())]
+    return []
+
+
+_MAGNITUDES = (10.0, 100.0, 1000.0)
+
+
+def magnitude_error(price: float, text: str) -> Optional[tuple[float, float]]:
+    """(written number, factor) when the stored price is a written number times or divided by 10/100/1000
+    (a k or m dropped or added). Only numbers written as a price (marker, thousands group or >= 4 digits)."""
+    if not price:
+        return None
+    for _tok, v, marked in line_numbers(_YEAR4.sub(" ", text or "")):
+        if v <= 0 or not (marked or v >= 1000):
+            continue
+        for f in _MAGNITUDES:
+            if _close(price, v * f) or _close(price * f, v):
+                return v, f
+    return None
+
+
+_CURRENCY_FAMILIES = (
+    ("HKD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:hkd|hk\$)|港币|港幣", re.I)),
+    ("USD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:usdt?|us\$|u\$d|u\.s\.d)(?![a-z])|(?<![A-Za-z0-9\-/.])\d[\d,.]*[kKmM]?\s?u(?![A-Za-z0-9/-])|美金|美元", re.I)),
+    ("EUR", re.compile(r"(?<![a-z])euros?(?![a-z])|(?<![a-z])eur(?![a-z])|€", re.I)),
+    ("AED", re.compile(r"(?<![a-z])aed(?![a-z])", re.I)),
+    ("CHF", re.compile(r"(?<![a-z])chf(?![a-z])", re.I)),
+    ("GBP", re.compile(r"(?<![a-z])gbp(?![a-z])|£", re.I)),
+    ("CNY", re.compile(r"(?<![a-z])(?:cny|rmb)(?![a-z])|人民币", re.I)),
+)
+
+
+def written_currencies(text: str) -> set[str]:
+    return {code for code, rx in _CURRENCY_FAMILIES if rx.search(text or "")}
+
+
+def _own_text(order: dict, text: str, lines: list[str]) -> Optional[tuple[str, str]]:
+    """(text of the offer's own block, the line to show) - the whole text for a one-line message."""
+    if _nonempty(lines) < 2:
+        return text, text.strip()
+    placed = own_block(order, lines)
+    if not placed:
+        return None
+    return _join(lines, placed[0]), lines[placed[0][0]].strip()
+
+
+def check_currency(order: dict, text: str, lines: list[str]) -> list[dict]:
+    """The stored currency against the currency written on the offer's own block. Several currencies in the
+    block (a price in EUR, paid in USDT) is ambiguous and not flagged."""
+    cur = (order.get("currency") or "").upper()
+    if not order.get("price"):
+        return []
+    own = _own_text(order, text, lines)
+    if not own:
+        return []
+    # only lines that carry a number count: "Welcome cash and Usdt" in a footer is no price currency
+    written = written_currencies("\n".join(ln for ln in own[0].split("\n") if re.search(r"\d", ln)))
+    if cur == "USD" and "$" in own[0]:
+        return []  # "$8900 HKD69k": the dollar sign is the stored USD price
+    if len(written) == 1 and cur not in written:
+        return [_finding("CURRENCY_MISMATCH", order, f"stored currency {cur or 'none'}, the line writes {sorted(written)[0]}", own[1])]
+    return []
+
+
+_LIKE_NEW = re.compile(r"(?:like|almost|nearly|as|looks?|99\s?%|98\s?%|95\s?%|mint)[\s-]*(?:new|brand\s*new)\b|\bnew\s*(?:condition|like|\d{2}\s?%)|\d{2}\s?%\s*_?new\b|\bnew\s*without\s*tags?", re.I)
+_NEW_WORD = re.compile(
+    r"(?<![A-Za-z])(?:brand\s*new|bnib|unworn|nos|new)(?![A-Za-z])"
+    r"(?!\s*(?:york|paper|box|dial|strap|bracelet|card|style|model|version|gen|generation|batch|clasp|hands?|bezel|case|link|"
+    r"papers|warranty|stock|arrival|arrive|price|list|dealer|buckle|band|rubber|movement|lug|serial|crown|face|edition|"
+    r"design|release|launch|colou?r))", re.I)
+_USED_WORD = re.compile(r"(?<![A-Za-z])(?:used|pre[\s-]?owned|second[\s-]?hand|worn)(?![A-Za-z])|二手", re.I)
+
+
+def check_condition_line(order: dict, text: str, lines: list[str]) -> list[dict]:
+    """Condition Unworn/Used against an explicit 'new' / 'used' on the offer's own block. A block that
+    says both ('new, used strap') is ambiguous and not flagged."""
+    cond = order.get("condition")
+    if cond not in ("Unworn", "Used") or str(order.get("order_type") or "").lower() == "buy":
+        return []  # a request's "new" is what the buyer wants, not the condition of a piece
+    own = _own_text(order, text, lines)
+    if not own:
+        return []
+    # "like new", "99% new", "almost new" is a worn piece sold as good as new: neither word
+    words = _LIKE_NEW.sub(" ", own[0])
+    new, used = bool(_NEW_WORD.search(words)), bool(_USED_WORD.search(words))
+    if new == used:
+        return []
+    if cond == "Unworn" and used:
+        return [_finding("CONDITION_CONTRADICTS_LINE", order, "stored Unworn, the line says used", own[1])]
+    if cond == "Used" and new:
+        return [_finding("CONDITION_CONTRADICTS_LINE", order, "stored Used, the line says new", own[1])]
+    return []
+
+
+CHECKS = (check_price, check_year, check_year_block, check_month, check_price_block, check_currency,
+          check_condition_line, check_block, check_discount, check_condition, check_wtb_from_sale)
 
 
 def audit_order(order: dict) -> list[dict]:
