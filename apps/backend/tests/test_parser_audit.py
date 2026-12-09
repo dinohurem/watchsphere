@@ -59,7 +59,8 @@ def test_year_not_in_line():
     # "126710blro oys n11 192k" stored 04/2021
     found = pa.audit_order(offer("126710blro oys n11 192k", ws_code="126710BLRO", reference="126710BLRO",
                                  price=192000, year=2021, watch_month=4))
-    assert [f["code"] for f in found] == ["YEAR_NOT_IN_LINE"]
+    # the stored month 4 contradicts the line's N11 as well
+    assert [f["code"] for f in found] == ["YEAR_NOT_IN_LINE", "MONTH_NOT_IN_LINE"]
 
 
 def test_year_different_from_the_written_one():
@@ -83,7 +84,7 @@ def test_year_missing():
     # P01: glued year the parser did not read
     found = pa.audit_order(offer("🦇1100S/000R-H115 2026New 278k HKD", ws_code="1100S/000R-H115", price=278000))
     assert [f["code"] for f in found] == ["YEAR_MISSING"]
-    assert codes(offer("⭐116500ln blk used 2022fs | $195,500", price=195500)) == ["YEAR_MISSING"]
+    assert codes(offer("⭐116500ln blk used 2022fs | $195,500", price=195500, condition="Used")) == ["YEAR_MISSING"]
 
 
 def test_year_missing_ignores_prices_and_references():
@@ -108,7 +109,8 @@ BLOCKS = "\n".join([
 def test_wrong_block():
     # "2016y HKD 998,000" sits under 5968G-001 but is stored on 5968G-010
     wrong = offer(BLOCKS, ws_code="5968G-010 Green", reference="5968G-010", price=998000, year=2016)
-    assert codes(wrong) == ["WRONG_BLOCK"]
+    # the same mix-up seen by the per-line checks: year and price both belong to the neighbour
+    assert codes(wrong) == ["PRICE_FROM_NEIGHBOR_LINE", "WRONG_BLOCK", "YEAR_NOT_IN_LINE"]
     right = offer(BLOCKS, ws_code="5968G-001 Blue", reference="5968G-001", price=998000, year=2016)
     assert codes(right) == []
     first = offer(BLOCKS, ws_code="5968G-010 Green", reference="5968G-010", price=909000, year=2023)
