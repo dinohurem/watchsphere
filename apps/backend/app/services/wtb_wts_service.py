@@ -3276,8 +3276,9 @@ def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -
     context. Two prices without their own year/reference ('126610LN / hkd 150k / usdt 19.2k': two
     currencies for one watch) stay ONE listing."""
     segs: list[tuple[int, str]] = []
+    foreign = {i for i, l in enumerate(lines) if _is_foreign_listing_line(l, watch_index)}
     for i, line in enumerate(lines):
-        if not _line_has_price(line):
+        if not _line_has_price(line) or i in foreign:
             continue
         pieces = [p for p in _SEG_SPLIT_RE.split(line) if p.strip()]
         priced = [p for p in pieces if _line_has_price(p)]
@@ -3303,7 +3304,7 @@ def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -
     if not (all(with_ref) or all(with_year)):
         return None
     seg_lines = {i for i, _ in segs}
-    context = [l for i, l in enumerate(lines) if i not in seg_lines]
+    context = [l for i, l in enumerate(lines) if i not in seg_lines and i not in foreign]
     ref_text = next((t for (i, t), has in zip(segs, with_ref) if has), None)
     watch_part = _strip_prices_and_years(ref_text, ref_of.get(segs[with_ref.index(True)][0], [])) if ref_text else ""
     out = []
@@ -3336,6 +3337,50 @@ def _has_reflike_token(line: str) -> bool:
                for m in _REFLIKE_RE.finditer(_normalize_hyphens(_clean_text(line))))
 
 
+_BARE_REF_NUMBER_RE = re.compile(r"(?<![\w.,$/\-])(?:\d{5,8}[A-Za-z]{0,3}|\d{2,3}\.\d{3}|(?!(?:19[5-9]|20[0-4])\d)\d{3,4}(?!\w))(?![\w.,/\-]*\d)(?![kKmM]\b)")
+
+
+_WRITTEN_YEAR_RE = re.compile(r"(?<![\w.])(?:(?:19|20)\d\d|\d{2})\s?(?:y|yr|yrs|year|years)(?![a-z])", re.I)
+
+
+def _has_foreign_ref_token(line: str) -> bool:
+    """The line carries a reference of its own that the catalogue does not know: a letter+digit token
+    ('31693/206G-8738', 'HPI01784') or a bare reference number left once prices and dates are masked out
+    ('336259 2024 new 1.32m hkd', '140.032 22y HKD:640000', '6006405, 2014 ...')."""
+    line = _WRITTEN_YEAR_RE.sub(" ", line)       # '2025year', '22years', '18y' are years, not references
+    if _has_reflike_token(line) or _RM_TOKEN_RE.search(_normalize_hyphens(_clean_text(line))):
+        return True
+    masked = _mask_prices_and_dates(_normalize_hyphens(_clean_text(line)))
+    # A bare number is a reference only when the line has its price elsewhere ('*11.200*' or '124060' alone
+    # is the price of the line above).
+    return any(_line_has_price(masked[:m.start()] + " " + masked[m.end():] + " " + line.replace(m.group(0), " "))
+               for m in _BARE_REF_NUMBER_RE.finditer(masked))
+
+
+def _is_foreign_listing_line(line: str, watch_index: dict) -> bool:
+    """A line that is another watch's listing: no catalogue reference, but a reference of its own and a
+    price or a year. Such a line never donates year, month, price, condition or remarks to a neighbour."""
+    if detect_brand_header(line) or find_references(line, watch_index):
+        return False
+    if not _has_foreign_ref_token(line):
+        return False
+    return _line_priced(line) or bool(extract_year_from_line(line) or extract_month_year_from_text(line))
+
+
+def without_foreign_lines(text: str, watch_index: dict) -> str:
+    """``text`` without the lines of other, unknown watches (see _is_foreign_listing_line). Only when the
+    listing holds a catalogue reference line - a text without one is returned unchanged (it is routed to
+    'not in database' as it is)."""
+    lines = text.split("\n")
+    if len(lines) < 2:
+        return text
+    real = [l for l in lines if l.strip() and not detect_brand_header(l) and find_references(l, watch_index)]
+    if not real:
+        return text
+    kept = [l for l in lines if not _is_foreign_listing_line(l, watch_index)]
+    return "\n".join(kept) if len(kept) < len(lines) else text
+
+
 def _line_priced(line: str) -> bool:
     return _line_has_price(line) or bool(find_discount(line)) or bool(extract_price_from_line(line)[0])
 
@@ -3365,7 +3410,7 @@ def own_listing_lines(text: str, watch_index: dict) -> str:
     while start > 0 and (start - 1) not in priced:
         start -= 1
     others = [i for i in priced if not start <= i <= end]
-    if not any(_has_reflike_token(lines[i]) for i in others):
+    if not any(_has_foreign_ref_token(lines[i]) for i in others):
         return text
     return "\n".join(lines[start:end + 1])
 
@@ -3461,6 +3506,23 @@ def _block_list_offers(content: str, watch_index: dict) -> Optional[list[str]]:
 
 
 def split_message_into_listings(content: str, watch_index: dict) -> tuple[str, list[str]]:
+    """Split a message into listings (§3), each holding only its own watch's lines: lines of another,
+    unknown watch (own reference + price/year) never end up in a listing (Dec 2026: 2022 from the line of a
+    different watch two lines above)."""
+    kind, texts = _split_message_raw(content, watch_index)
+    if kind == "list":
+        return kind, texts
+    out: list[str] = []
+    for t in texts:
+        clean = without_foreign_lines(t, watch_index)
+        if clean is not t and not any(_line_priced(l) for l in clean.split("\n")) \
+                and any(_line_priced(l) for l in t.split("\n")):
+            continue          # its only price was another watch's line
+        out.append(clean)
+    return kind, out or texts
+
+
+def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]:
     """Decide how a message splits into listings (§3).
 
     Counts the real references first:
