@@ -337,7 +337,14 @@ WATCH_DESCRIPTOR_ALIASES = {
     "ice blue": "Ice Blue",
     # Color abbreviations commonly used in stock lists
     "blk": "Black",
+    "bik": "Black",          # "BIk": capital I typed for l
     "black": "Black",
+    "sliver": "Silver",      # real dealer typos (Dec 2026): the AI read all of them correctly
+    "silvr": "Silver",
+    "oynx": "Onyx",
+    "pis": "Pistachio",
+    "pista": "Pistachio",
+    "rome": "Roman",
     "wht": "White",
     "white": "White",
     "blu": "Blue",
@@ -776,6 +783,9 @@ def detect_post_type(content: str) -> Optional[str]:
     return "MIXED" if len(modes) > 1 else modes.pop()
 
 
+MIN_STEM_LEN = 4
+
+
 def ref_stem(ref: str) -> str:
     """Reference stem: lower case, no spaces, cut at the first '.' or '-'.
     Richard Mille keeps its dash part ('RM07-01' → 'rm07-01')."""
@@ -785,7 +795,13 @@ def ref_stem(ref: str) -> str:
     m = re.match(r'^rm\d+(?:-\d+)?', s)
     if m:
         return m.group(0)
-    return re.split(r'[.\-]', s, maxsplit=1)[0]
+    stem = re.split(r'[.\-]', s, maxsplit=1)[0]
+    if len(stem) < MIN_STEM_LEN and len(stem) < len(s):
+        # "220.10.41.21.01.003" (Omega), "911.JX.0128" (Hublot), "03.9102.9004/90.I001" (Zenith): the part
+        # before the first dot is a family number shared by hundreds of watches. A stem family built on it
+        # listed every Omega 220 as a "variant" of a reference the catalog did not even have (Dec 2026).
+        return ""
+    return stem
 
 
 def digit_key(ref: str) -> str:
@@ -826,6 +842,17 @@ async def cached_watch_index() -> dict:
             c["index"] = await build_watch_index()
             c["key"], c["at"] = key, time.monotonic()
         return c["index"]
+
+
+def _bare_descriptor_alias(alias: str) -> bool:
+    """An alias that is one colour / bracelet / index word ("pink", "choco", "tiffany") names no watch: the
+    catalog has it on 116515LN Sundust, so every "pink" line of a dealer that wrote ANOTHER reference
+    ("26231ST 2018 Pink", "25986ck pink") was matched to the Sundust (Dec 2026)."""
+    from app.services.ws_quality.variants import CANON
+
+    a = alias.strip().lower()
+    return bool(a) and " " not in a and not re.search(r"\d", a) and a in CANON
+
 
 
 async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
@@ -914,7 +941,7 @@ async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
 
         for alias in w["aliases"]:
             key = alias.lower()
-            if key:
+            if key and not _bare_descriptor_alias(key):
                 by_alias.setdefault(key, []).append(w)
                 # "126508 John Mayer" is also written nickname first: "John Mayer 126508"
                 if ref and key.startswith(ref + " ") and len(key) > len(ref) + 2:
@@ -957,7 +984,7 @@ async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
     for w in watches:
         for s in [w["ws_code"], w["reference"]] + w["oem_references"] + w["aliases"]:
             s = s.strip()
-            if s:
+            if s and not _bare_descriptor_alias(s.lower()):
                 fuzzy_candidates.append((s.lower(), w))
     fuzzy_by_digits: dict[str, list[tuple[str, dict]]] = {}
     for s_, w in fuzzy_candidates:
@@ -996,7 +1023,18 @@ async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
     oem_ref_pattern = _build_combined_pattern(by_oem_ref.keys())
     alias_pattern = _build_combined_pattern(by_alias.keys())
 
+    # Letters and digits only: "511.nx7071.rx" is the catalog's "511.NX.7071.RX", "298617- 3001" is "298617-3001".
+    by_normkey: dict[str, list[dict]] = {}
+    for w in watches:
+        for k in [w["reference"], (w["ws_code"] or "").split(" ")[0]] + w["oem_references"]:
+            nk = re.sub(r"[^a-z0-9]", "", (k or "").lower())
+            if len(nk) >= 8:
+                lst = by_normkey.setdefault(nk, [])
+                if w not in lst:
+                    lst.append(w)
+
     return {
+        "by_normkey": by_normkey,
         "by_ws_code": by_ws_code,
         "by_oem_ref": by_oem_ref,
         "by_alias": by_alias,
@@ -1328,9 +1366,13 @@ def _disambiguate_matches(matches: list[dict], line_tokens: list[str]) -> list[d
 
     # Build resolved tokens: expand abbreviations to canonical names
     resolved_tokens = []
-    for token in _strip_metal_tokens(line_tokens):
+    stripped_tokens = _strip_metal_tokens(line_tokens)
+    for i, token in enumerate(stripped_tokens):
         t = _fold(token).strip('.,;:!()[]')
         if not t:
+            continue
+        if t == 'full' and i + 1 < len(stripped_tokens) and _fold(stripped_tokens[i + 1]).startswith(('dia', 'drill', 'pave')):
+            resolved_tokens.append([t])  # "RM010RG Full diamond": the setting, not "full set"
             continue
         # Skip month codes, prices, years
         if re.match(r'^[nN]\d', t):
@@ -1466,6 +1508,11 @@ def fuzzy_match_ref(
     # Fuzzy only within the same digit sequence: RM0701 ≠ RM7201,
     # 5980/1A ≠ 5905/1A, 116613LN ≠ 126613LN. Letters may differ, digits may not.
     ref_dk = digit_key(ref_lower)
+    if not ref_dk and re.search(r'[.\-]', ref_lower) and not ref_stem(ref_lower) and re.match(r'^[a-z0-9]{1,3}[.\-]', ref_lower):
+        # "220.10.41.21.01.003": no stem to keep the search inside one digit sequence, and a full dotted
+        # reference that is not in the catalog is another watch, never a "similar" one (89 % = another dial).
+        _fuzzy_match_cache[cache_key] = ([], None)
+        return [], None
     if ref_dk:
         by_dk = watch_index.get("fuzzy_by_digits")
         if by_dk is None:
@@ -2099,9 +2146,14 @@ def _has_descriptor_conflict(candidate: dict, line_tokens: Optional[list[str]]) 
             expanded.append(canonical.lower())
     haystack = haystack + " " + " ".join(expanded)
 
-    for raw in _strip_metal_tokens(line_tokens):
+    stripped_toks = _strip_metal_tokens(line_tokens)
+    for ti, raw in enumerate(stripped_toks):
         t = _fold(raw).strip().strip('.,;:!()[]')
         if not t:
+            continue
+        if t == 'fullgold' or (t == 'gold' and ti > 0 and _fold(stripped_toks[ti - 1]) in ('full', 'solid', 'all')):
+            # "full gold" is the case. A variant that does not name it (116598TBR Diamond Bracelet) still fits;
+            # one that does ("15510OR Blue Full Gold") is matched on its words as before.
             continue
         # Skip month codes, prices, years, common non-descriptor words
         if re.match(r'^[nN]\d', t) or re.match(r'^[\d,.]+[kKmM]?$', t):
@@ -2197,6 +2249,43 @@ def _resolve_family(family: list[dict], tokens: Optional[list[str]], brand_hint:
     return picked
 
 
+_GLUED_DESCRIPTOR_RE = re.compile(
+    r"^(\d{4,6}[a-z]{0,3}?)(black|blk|blue|blu|green|grn|white|wht|grey|gray|pink|choco|choc|champ|champagne|silver|sliver|"
+    r"ombre|mete|meteorite|onyx|oynx|pave|tiffany|tiff|pistachio|salmon|slate|beige|cream|ivory|purple|lavender|"
+    r"mint|olive|yellow|orange|red|brown|jub|jubilee|oys|oyster|rom|roman|wim|sundust)$")
+_RM_MATERIAL_REF_RE = re.compile(r"^(rm\d{2,3}(?:-\d{2})?)(ti|ntpt|tpt|rg|wg|pg|ca|fq|ce|sp)$")
+
+
+_CODE_LIKE_RE = re.compile(r"[a-z]{1,2}\d{3,4}|\d{4}")
+
+
+def _ref_suffix(ref: str) -> str:
+    """What follows the stem of a reference, letters and digits only: "1100S/000G-B734" -> "b734"."""
+    s = re.sub(r'\s+', '', _normalize_hyphens(ref or '').lower())
+    stem = ref_stem(s)
+    rest = s[len(stem):] if stem and s.startswith(stem) else ""
+    return re.sub(r'[^a-z0-9]', '', rest)
+
+
+def variant_code_conflict(ref: str, watch: dict) -> bool:
+    """The dealer wrote a full reference with a variant code ("1100S/000G-B734", "25558/000R-9759", "CBU2080.bf0009") and
+    this watch's own reference carries ANOTHER code: it is a sibling (other strap, other dial), not the watch.
+    Matching it by its stem put 1100S/000G-B734 on 1100S/000G-H175 (Dec 2026). A suffix that is only a catalogue
+    number of the maker (Rolex "-0036", Patek "-001": not part of the catalog reference) is no variant code."""
+    want = _ref_suffix(ref)
+    if not want or not _CODE_LIKE_RE.fullmatch(want):
+        return False
+    own = []
+    for key in (watch.get("reference"), (watch.get("ws_code") or "").split(" ")[0]):
+        suf = _ref_suffix(key or "")
+        if suf:
+            own.append(suf)
+    if not own:
+        return False
+    return want not in own
+
+
+
 def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = None,
                        line_tokens: Optional[list[str]] = None,
                        return_fuzzy_score: bool = False,
@@ -2218,6 +2307,18 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
     """
     ref_lower = _normalize_hyphens(ref).lower().strip()
     tokens = list(line_tokens or [])
+    in_catalog = any(ref_lower in watch_index[k] for k in ("by_ws_code", "by_reference", "by_oem_ref", "by_alias"))
+    glued = None if in_catalog else _GLUED_DESCRIPTOR_RE.match(ref_lower)
+    if glued:
+        # "336934green jub", "124200pink", "126621choco": the colour is written straight after the number
+        ref_lower = glued.group(1)
+        tokens = [glued.group(2)] + tokens
+    else:
+        mat = _RM_MATERIAL_REF_RE.match(ref_lower)
+        if mat:
+            # "RM010RG Full diamond": the reference is RM010, "RG" (rose gold) tells the variant
+            ref_lower = mat.group(1)
+            tokens = [mat.group(2)] + tokens
 
     def _ret(m, score):
         if return_fuzzy_score:
@@ -2259,7 +2360,12 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
 
     # 4. Reference exact.
     if ref_lower in watch_index["by_reference"]:
-        return _ret(_resolve_family(watch_index["by_reference"][ref_lower], tokens, brand_hint, diag), None)
+        resolved = _resolve_family(watch_index["by_reference"][ref_lower], tokens, brand_hint, diag)
+        if resolved:
+            return _ret(resolved, None)
+        # Nothing of the plain-reference family fits the line ("26231ST Pink": only the Green has the plain
+        # reference, the Pink one is catalogued under the maker's long reference): the stem family below
+        # holds every variant of this reference.
 
     # 4a. Reference written with a space before its suffix: "126710 grnr" → 126710GRNR (never fuzzy
     # to 126710BLRO; test chats Nov 2026). The variants of that reference are resolved as usual.
@@ -2290,14 +2396,30 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
 
     # 4c. Reference stem: '15210OR' → '15210OR.OO.A056KB.01', '228349rbr-0036' →
     # '228349RBR'. Several variants on one stem: colour word decides, else unsure.
+    # 4c-0. Same reference, other punctuation: "511.nx7071.rx" = "511.NX.7071.RX", "298617- 3001" = "298617-3001".
+    nk = re.sub(r"[^a-z0-9]", "", ref_lower)
+    by_nk = (watch_index.get("by_normkey") or {}).get(nk) if len(nk) >= 8 else None
+    if by_nk:
+        return _ret(_resolve_family(by_nk, tokens, brand_hint, diag), None)
+    # 4c-1. "5000-36S40-O52A" is model 5000, variant 36S40, strap O52A: the catalog ws code is "5000 36S40".
+    groups = [g for g in re.split(r'[\s\-]+', ref_lower) if g]
+    if len(groups) >= 3:
+        for joined in (f"{groups[0]} {groups[1]}", f"{groups[0]}-{groups[1]}"):
+            hit = watch_index["by_ws_code"].get(joined)
+            if hit:
+                return _ret(_resolve_family(_family_of([hit]), tokens, brand_hint, diag), None)
     stem = ref_stem(ref_lower)
     by_stem = watch_index.get("by_stem") or {}
     if stem and stem in by_stem:
-        return _ret(_resolve_family(by_stem[stem], tokens, brand_hint, diag), None)
+        family = [w for w in by_stem[stem] if not variant_code_conflict(ref_lower, w)]
+        if family:
+            return _ret(_resolve_family(family, tokens, brand_hint, diag), None)
+        return _ret([], None)  # the stem exists but every watch of it carries another variant code
 
     # 5. Fuzzy matching fallback — only within the same digit sequence.
     global _fuzzy_match_count
     fuzzy_results, fuzzy_score = fuzzy_match_ref(ref, watch_index, brand_hint)
+    fuzzy_results = [w for w in fuzzy_results if not variant_code_conflict(ref_lower, w)]
     if fuzzy_results:
         if len(fuzzy_results) > 1:
             fuzzy_results = _resolve_family(fuzzy_results, tokens, brand_hint, diag)
@@ -2348,6 +2470,14 @@ def match_watch(content: str, watch_index: dict, brand_hint: Optional[str] = Non
     when the variant is open, all variants are returned (diag marks it unsure)."""
     # 'RM 11-03' is the reference RM11-03 (written with a space; '11-03' is no date there)
     masked = _mask_prices_and_dates(_RM_SPACE_RE.sub(r"\1\2", _normalize_hyphens(content)))
+    bare_numbers = list(re.finditer(r'(?<![A-Za-z0-9/\-.,])\d{4,6}(?![A-Za-z0-9/\-.,]|[ \t]?[kKmM])', masked))
+    if len(bare_numbers) >= 2:
+        # "79000 tiff n12 35500 unadj": a second bare number that is the line's price is no reference,
+        # whatever the catalog holds under that number.
+        price = _num(_extract_price_from_line_basic(masked)[0])
+        for m in bare_numbers[1:]:
+            if price is not None and int(m.group(0)) == int(price):
+                masked = masked[:m.start()] + " " * (m.end() - m.start()) + masked[m.end():]
     content_lower = masked.lower()
     tokens = _clean_text(masked).lower().split()
 
@@ -3282,6 +3412,9 @@ def _token_is_known_ref(tok: str, watch_index: dict) -> bool:
             return True
     if ref_stem(t) in (watch_index.get("by_stem") or {}):
         return True
+    nk = re.sub(r"[^a-z0-9]", "", t)
+    if len(nk) >= 8 and nk in (watch_index.get("by_normkey") or {}):
+        return True
     # Bare digits ('126334') only when that digit sequence is a catalog reference.
     if re.fullmatch(r'\d{4,6}', t) and t in (watch_index.get("by_digits") or {}):
         return True
@@ -3314,6 +3447,14 @@ def find_references(line: str, watch_index: dict) -> list[str]:
             continue
         if tok.lower() not in [r.lower() for r in refs]:
             refs.append(tok)
+    if len(refs) > 1:
+        # "79000 tiff n12 35500 unadj": the bare number after the reference is the price, even when the catalog
+        # has a watch "35500" (it made the line "Ambiguous match: 79000, 35500").
+        bare = [r for r in refs[1:] if re.fullmatch(r'\d{4,6}', r)]
+        if bare:
+            amount = _extract_price_from_line_basic(line)[0]
+            price = _num(amount)
+            refs = [r for r in refs if not (r in bare and price is not None and int(price) == int(r))]
     return refs
 
 

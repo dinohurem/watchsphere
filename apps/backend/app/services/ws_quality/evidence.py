@@ -2,6 +2,7 @@
 import re
 from typing import Iterable, Set, Optional, List, Tuple
 from .normalize import clean
+from .discount import find_discount
 
 _DESC = (r"black|blk|blue|blu|green|grn|white|wht|grey|gray|silver|champ|choco|chocolate|pink|purple|ombre|index|roman|rom|jub|jubilee|"
          r"oys|oyster|mete|meteorite|wim|wimbledon|tiffany|tiff|ice|mint|olive|pave|red|yellow|orange|salmon|brown|cream|beige|lavender|"
@@ -16,9 +17,13 @@ def norm(s: str) -> str:
 _BRAND_GLUE = re.compile(r"(?<![A-Za-z0-9])(AP|PP|VC|ROLEX|PATEK|TUDOR|OMEGA|CARTIER)(?=\d{4})", re.I)
 
 
+_RM_MATERIAL_GLUE = re.compile(r"(?<![A-Za-z0-9])(RM\s?\d{2,3}(?:-\d{2})?)(ti|ntpt|tpt|rg|wg|pg|ca|fq|ce|sp)(?![A-Za-z0-9])", re.I)
+
+
 def prep(text: str) -> str:
-    """clean() + split glued descriptors and brand prefixes: 228239OMBRE -> 228239 OMBRE, AP16202ST -> AP 16202ST"""
-    return _BRAND_GLUE.sub(r"\1 ", _GLUE.sub(" ", clean(text)))
+    """clean() + split glued descriptors and brand prefixes: 228239OMBRE -> 228239 OMBRE, AP16202ST -> AP 16202ST,
+    RM74-01TI -> RM74-01 TI (Richard Mille dealers glue the material to the reference: RM037RG, RM17-01RG)"""
+    return _RM_MATERIAL_GLUE.sub(r"\1 \2", _BRAND_GLUE.sub(r"\1 ", _GLUE.sub(" ", clean(text))))
 
 
 def watch_forms(ws_code: str, reference: str = "", oem_references: Iterable[str] = (), aliases: Iterable[str] = ()) -> Tuple[Set[str], Set[str]]:
@@ -142,6 +147,12 @@ def price_readings(text: str) -> Set[int]:
             out.update({int(v + 1e-6), round(v)})
         except ValueError:
             pass
+    # The parser's own reading of "list price - discount" (any notation it accepts: "23.%", "~HKD168,000~ -21%",
+    # "$130000 hkd-22%", "-15" without a percent sign), with its half-up rounding. One line at a time.
+    for ln in (text or "").split("\n"):
+        d = find_discount(ln)
+        if d and d.price:
+            out.add(int(d.price))
     return out
 
 
