@@ -82,10 +82,38 @@ def _amount(num: str, suf: Optional[str]) -> Optional[float]:
         return None
 
 
+_CUR_WORDS = re.compile(_CUR, re.I)
+
+
+def _inside_reference(s: str, m: "re.Match") -> bool:
+    """Is the 'price' of this match the front of a hyphenated reference token?
+
+    "81010-11-131-11A $114000 -25%" reads 81010 minus 11 % = 72,099 and "5015-12B30-B52A $133000 -44%"
+    reads 5015 minus 12 % = 4,413: the digits of the reference, not a list price (Dec 2026: the guard held
+    all of them, the Unsure tab filled up). A real price has a currency or k/m next to it, or stands alone
+    ("565000-25%", "33200 -14"); a token that carries letters or several hyphen groups is a reference."""
+    if m.group("pre") or m.group("post") or m.group("suf"):
+        return False
+    start = m.start("num")
+    lo = start
+    while lo > 0 and not s[lo - 1].isspace():
+        lo -= 1
+    hi = m.end("num")
+    while hi < len(s) and not s[hi].isspace():
+        hi += 1
+    token = s[lo:hi]
+    token = _CUR_WORDS.sub("", token).strip("~*()[]|,.:;")
+    if re.search(r"[A-Za-z]", token) and re.search(r"\d", token) and "-" in token:
+        return True
+    return token.count("-") >= 2
+
+
 def find_discount(line: str) -> Optional[Discount]:
     """The first 'price - discount' of a line, else None. `line` should be ONE watch line."""
     s = normalize_discount_text(line)
     for m in _RX.finditer(s):
+        if _inside_reference(s, m):
+            continue
         word = (m.group("word") or "").lower()
         if word in _NOT_A_WORD:
             continue
