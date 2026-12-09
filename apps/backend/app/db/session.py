@@ -91,6 +91,19 @@ async def connect_to_mongo():
             exc.code, str(exc)[:200],
         )
         await _init_beanie_without_indexes(database, models)
+    await ensure_dedupe_index(Order)
+
+
+async def ensure_dedupe_index(order_model) -> None:
+    """Unique fingerprint of imported offers (see ``offer_lifecycle.dedupe_key``): two imports racing to
+    insert the same dealer line cannot both succeed. Partial, so the 213k offers without one (and every
+    app user's order) are not indexed. Without the index imports still work, just without the guard."""
+    try:
+        await order_model.get_motor_collection().create_index(
+            "dedupe_key", name="dedupe_key_unique", unique=True,
+            partialFilterExpression={"dedupe_key": {"$type": "string"}})
+    except Exception as exc:
+        logger.error("Could not create the unique dedupe_key index on orders: %s", str(exc)[:200])
 
 
 async def _init_beanie_without_indexes(database, models) -> None:

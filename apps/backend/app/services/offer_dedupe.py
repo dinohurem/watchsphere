@@ -6,9 +6,12 @@ active imported offers and, per dealer + side + WS code:
 
 1. offers with the same dealer line (``source_text``, normalised): keep the newest, the rest are
    older readings of the same line;
-2. of what is left, offers with exactly the same reading (year, month, condition, price,
-   currency): keep the newest, the rest are exact copies (a line that reached the app with
-   slightly different source text, e.g. from two groups).
+2. of what is left, offers with exactly the same reading (year, month, price, currency, and the
+   condition only where the dealer's line states one): keep the newest, the rest are exact copies
+   (a line that reached the app with slightly different source text, e.g. from two groups).
+
+Lines are compared by ``lifecycle.line_key`` (case, spacing, emoji, punctuation ignored; a source
+text that still holds a whole message is reduced to the offer's own line).
 
 A source text that several offers share because it is a whole message (a year per offer) is told
 apart by the reading, so a dealer's 2019/2022/2024 pieces from one message stay three offers.
@@ -16,6 +19,7 @@ apart by the reading, so a dealer's 2019/2022/2024 pieces from one message stay 
 The older ones are not deleted: they are set to ``expired`` with ``superseded_by`` = the id of the
 kept offer, so imports never bring them back and the clean-up can be undone from the database.
 """
+import asyncio
 import logging
 from datetime import datetime
 from typing import Any, Optional
@@ -36,7 +40,8 @@ def _reading(o: dict) -> tuple:
         my = str(o["year_raw"]).strip().lower()
     elif o.get("year"):
         my = str(o["year"])
-    return (my, str(o.get("condition") or "").lower(), round(o.get("price") or 0), (o.get("currency") or "").upper())
+    # the condition counts only where the dealer's own line states it (see identity_condition)
+    return (my, lifecycle.identity_condition(o.get("source_text"), o.get("condition")), round(o.get("price") or 0), (o.get("currency") or "").upper())
 
 
 def _rank(o: dict) -> tuple:
@@ -61,7 +66,7 @@ def plan(orders: list[dict]) -> list[tuple[dict, dict, str]]:
         # message with one offer per reading: only identical readings are copies there.
         by_line: dict[str, list[dict]] = {}
         for o in offers:
-            lk = lifecycle.line_key(o.get("source_text"))
+            lk = lifecycle.own_line_key(o.get("source_text"), o.get("price"), o.get("year"))
             if lk:
                 by_line.setdefault(lk, []).append(o)
         for group in by_line.values():
@@ -86,6 +91,21 @@ def plan(orders: list[dict]) -> list[tuple[dict, dict, str]]:
             for o in group:
                 if o is not keep:
                     out.append((o, keep, "exact_copy"))
+    return _resolve_chains(out)
+
+
+def _resolve_chains(pairs: list[tuple[dict, dict, str]]) -> list[tuple[dict, dict, str]]:
+    """A kept offer of rule 1 can be an exact copy of another one under rule 2: point everything at the
+    offer that finally stays, so no superseded offer points at another superseded one."""
+    final = {old["_id"]: keep for old, keep, _r in pairs}
+    out = []
+    for old, keep, reason in pairs:
+        for _ in range(5):
+            nxt = final.get(keep["_id"])
+            if nxt is None:
+                break
+            keep = nxt
+        out.append((old, keep, reason))
     return out
 
 
@@ -155,3 +175,65 @@ async def collapse_duplicates(dry_run: bool = True) -> dict[str, Any]:
     result["expired"] = changed
     logger.info("offer clean-up: %d duplicate offer(s) expired on %d watch(es)", changed, len(codes))
     return result
+
+
+# --------------------------------------------------------------------------- #
+# Daily run in the worker
+
+STATE_KEY = "offer_collapse"
+CHECK_INTERVAL_SECONDS = 15 * 60
+MODES = ("off", "dry_run", "apply")
+
+
+def is_due(now: datetime, last_run: Optional[datetime], hour_utc: int) -> bool:
+    slot = now.replace(hour=hour_utc, minute=0, second=0, microsecond=0)
+    return now >= slot and (last_run is None or last_run < slot)
+
+
+def collapse_mode() -> str:
+    from app.core.config import settings
+
+    mode = (settings.OFFER_COLLAPSE_MODE or "off").strip().lower()
+    return mode if mode in MODES else "off"
+
+
+async def run_scheduled(now: Optional[datetime] = None) -> Optional[dict[str, Any]]:
+    """Run the clean-up when it is due (once a day). ``OFFER_COLLAPSE_MODE``: ``off`` (default, nothing
+    runs), ``dry_run`` (counts and samples are logged, nothing changes), ``apply`` (older duplicates are
+    set to expired with ``superseded_by``; nothing is deleted). The run is claimed in a state row before
+    it starts, so a restart or a second instance does not run it twice."""
+    from app.core.config import settings
+    from app.models.pipeline import PipelineReportState
+
+    mode = collapse_mode()
+    if mode == "off":
+        return None
+    now = now or datetime.utcnow()
+    state = await PipelineReportState.find_one({"key": STATE_KEY})
+    if not is_due(now, state.last_sent_at if state else None, settings.OFFER_COLLAPSE_HOUR_UTC):
+        return None
+    if state is None:
+        state = PipelineReportState(key=STATE_KEY)
+    state.last_sent_at = now
+    await state.save()
+    result = await collapse_duplicates(dry_run=(mode != "apply"))
+    logger.info("offer clean-up (%s): %d active offers scanned, %d duplicates %s, by reason %s",
+                mode, result["scanned_active_offers"], result["duplicates"],
+                "expired" if mode == "apply" else "found (dry run)", result["by_reason"])
+    for sample in result["samples"][:5]:
+        logger.info("offer clean-up sample: %s", sample)
+    return result
+
+
+async def collapse_loop() -> None:
+    """Worker: the daily clean-up. Never raises."""
+    if collapse_mode() == "off":
+        logger.info("offer clean-up: off (OFFER_COLLAPSE_MODE)")
+        return
+    await asyncio.sleep(180)
+    while True:
+        try:
+            await run_scheduled()
+        except Exception as exc:
+            logger.warning("offer clean-up failed: %s", str(exc)[:200])
+        await asyncio.sleep(CHECK_INTERVAL_SECONDS)

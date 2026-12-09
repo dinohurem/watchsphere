@@ -462,6 +462,110 @@ async def _stored_spellings(model, query: dict, codes: set[str], *, cache_second
     return out
 
 
+def _line_keys_of(o) -> set:
+    """The line keys an offer answers to: its text as stored and, when that is a whole message, its own line."""
+    from app.services import offer_lifecycle as lifecycle
+
+    text = o.source_text
+    if not text:
+        return set()
+    return {lifecycle.line_key(text), lifecycle.own_line_key(text, o.price, o.year)} - {""}
+
+
+_READING_FIELDS = (
+    "price", "currency", "usd_price", "condition", "condition_raw", "year", "watch_month", "year_raw",
+    "date_from_photo", "remarks", "notes", "firm_order", "source_text", "source_image", "source_group",
+    "source_run_id", "match_method", "ai_reason", "description", "country_code", "country_name",
+)
+
+
+async def _insert_new_offers(docs: list, now: datetime) -> tuple[list, list, set]:
+    """Insert the new offers; a fingerprint another import inserted first (``dedupe_key`` is unique)
+    turns the copy into a repost of that offer instead of a second one.
+
+    Returns (offers inserted, offers of other imports that were refreshed instead, WS codes whose stats changed)."""
+    from pymongo.errors import BulkWriteError
+
+    from app.services import offer_lifecycle as lifecycle
+
+    inserted: list = []
+    refreshed: list = []
+    codes: set = set()
+    pending = list(docs)
+    for attempt in range(2):
+        if not pending:
+            break
+        for doc in pending:
+            if doc.id is None:
+                doc.id = PydanticObjectId()  # known up front: a failed batch does not report its ids
+        failed: dict[int, Any] = {}
+        for i in range(0, len(pending), 500):
+            batch = pending[i:i + 500]
+            try:
+                await Order.insert_many(batch, ordered=False)
+            except BulkWriteError as exc:
+                errors = (exc.details or {}).get("writeErrors", [])
+                if any(e.get("code") != 11000 for e in errors):
+                    raise
+                for e in errors:
+                    failed[id(batch[e["index"]])] = batch[e["index"]]
+        inserted.extend(d for d in pending if id(d) not in failed)
+        retry = []
+        for doc in failed.values():
+            existing = await _conflicting_offer(doc)
+            if existing is None:
+                doc.dedupe_key = None  # not the same line any more: a separate offer, no fingerprint
+                doc.id = None
+                retry.append(doc)
+                continue
+            if await _refresh_from_copy(existing, doc, now):
+                codes.add((existing.ws_code or "").strip())
+            refreshed.append(existing)
+        pending = retry
+    return inserted, refreshed, codes
+
+
+async def _conflicting_offer(doc) -> Optional[Order]:
+    """The offer that holds this copy's fingerprint, when it really is the same dealer line."""
+    existing = await Order.find_one({"dedupe_key": doc.dedupe_key})
+    hops = 0
+    while existing is not None and existing.superseded_by and hops < 3:
+        try:
+            nxt = await Order.get(PydanticObjectId(existing.superseded_by))
+        except Exception:
+            nxt = None
+        if nxt is None:
+            break
+        existing, hops = nxt, hops + 1
+    if existing is None or not (_line_keys_of(existing) & _line_keys_of(doc)):
+        return None
+    return existing
+
+
+async def _refresh_from_copy(existing: Order, doc: Order, now: datetime) -> bool:
+    """Apply the reading of a copy that lost the insert race to the offer that won it, like a repost:
+    the newer post wins, a changed price goes to ``price_history``, an expired offer comes back."""
+    posted = doc.created_at or now
+    if existing.created_at and posted < existing.created_at:
+        return False
+    reading = {k: getattr(doc, k) for k in _READING_FIELDS}
+    reading["posted"] = posted
+    price_changed = bool(doc.price) and (
+        round(doc.price) != round(existing.price or 0)
+        or (doc.currency or "").upper() != (existing.currency or "").upper())
+    if price_changed:
+        existing.price_history = list(existing.price_history or []) + [
+            {"price": existing.price, "currency": existing.currency, "until": posted}]
+        existing.price_approved = False
+    _apply_reading(existing, reading, existing.order_type.value, now)
+    if existing.status != OrderStatus.HELD:
+        existing.status = OrderStatus.ACTIVE
+    if not existing.first_seen_at:
+        existing.first_seen_at = existing.created_at
+    await existing.save()
+    return True
+
+
 def _stats_fingerprint(o) -> tuple:
     """Everything market_stats reads from an order (``ORDER_PROJECTION`` -> ``listing_from_order`` ->
     ``compute_stats``): if this does not change, the stats of its WS code do not either."""
@@ -848,12 +952,14 @@ async def import_order_rows(
                 dup_month_year = year_raw.strip().lower()
             elif watch_year:
                 dup_month_year = str(watch_year)
+            line_text, _msg = _row_texts(row)
+            # The condition in the identity is the one the dealer wrote on the line, not the inferred
+            # one (the same unlabelled line reads Unworn in one group and Used in another).
             my_key = lifecycle.offer_key(
                 order_type.value, dup_ws, dup_phone, dup_month_year,
-                order_condition.value if order_condition else "",
+                lifecycle.identity_condition(line_text, order_condition.value if order_condition else ""),
             )
             posted = message_timestamp or now
-            line_text, _msg = _row_texts(row)
             lk = lifecycle.line_key(line_text)
             slot = (order_type.value, dup_ws, dup_phone)
 
@@ -893,8 +999,13 @@ async def import_order_rows(
                     my = o.year_raw.strip().lower()
                 elif o.year:
                     my = str(o.year)
-                return lifecycle.offer_key(o.order_type.value, dup_ws, dup_phone, my,
-                                           o.condition.value if o.condition else "")
+                return lifecycle.offer_key(
+                    o.order_type.value, dup_ws, dup_phone, my,
+                    lifecycle.identity_condition(o.source_text, o.condition.value if o.condition else ""))
+
+            def _is_line(o, key: str) -> bool:
+                """Is ``key`` the line this offer came from (also when it still holds the whole message)?"""
+                return key in _line_keys_of(o)
 
             def _same_price(o) -> bool:
                 return bool(price) and round(price) == round(o.price or 0) and \
@@ -903,7 +1014,7 @@ async def import_order_rows(
             existing_order = None
             cands = existing_by_slot.get(slot, [])
             if lk:
-                same_line = [o for o in cands if lifecycle.line_key(o.source_text) == lk]
+                same_line = [o for o in cands if _is_line(o, lk)]
                 # The source text can be a whole message several offers came from (a year per
                 # offer): then the line alone does not tell them apart, the reading does.
                 shared = claimed.get(lk, 1) > 1 or len(same_line) > 1
@@ -933,7 +1044,7 @@ async def import_order_rows(
                 # Lines of one message never overwrite each other.
                 free = [o for o in cands
                         if touched_this_import.get(id(o)) != (dup_phone, posted)
-                        and (not lk or not o.source_text or lifecycle.line_key(o.source_text) not in claimed)]
+                        and (not lk or not o.source_text or not (_line_keys_of(o) & claimed.keys()))]
                 free = [o for o in free if o.status != OrderStatus.EXPIRED] or free
                 if not lk:
                     # A row without the dealer's text (hand-made CSV): same card date + condition.
@@ -952,7 +1063,7 @@ async def import_order_rows(
                     skipped_duplicates += 1
                     continue
                 if touched_this_import.get(id(existing_order)) == (dup_phone, posted) and lk and \
-                        lifecycle.line_key(existing_order.source_text) == lk:
+                        _is_line(existing_order, lk):
                     skipped_duplicates += 1  # the same line again in another group of the same message
                     continue
                 touched_this_import[id(existing_order)] = (dup_phone, posted)
@@ -997,6 +1108,8 @@ async def import_order_rows(
 
             order_source_rows.append(row)
             order_docs.append(Order(
+                dedupe_key=lifecycle.dedupe_key(order_type.value, dup_ws, dup_phone, lk, dup_month_year,
+                                                price, currency) if dup_ws and dup_phone else None,
                 order_type=order_type,
                 brand=watch_brand,
                 model=watch_model,
@@ -1158,25 +1271,26 @@ async def import_order_rows(
 
     new_order_ids: list[str] = []
     if order_docs:
-        for i in range(0, len(order_docs), BATCH_SIZE):
-            batch = order_docs[i:i + BATCH_SIZE]
-            result = await Order.insert_many(batch)
-            inserted = list(getattr(result, "inserted_ids", []) or [])
-            for doc, oid in zip(batch, inserted):
-                if doc.id is None:
-                    doc.id = oid
-            new_order_ids.extend(str(oid) for oid in inserted)
+        # Imports of other groups run at the same time: a line they inserted after this import loaded
+        # the dealer's offers collides on the unique fingerprint and refreshes that offer instead.
+        order_docs, raced, raced_codes = await _insert_new_offers(order_docs, now)
+        matched_count -= len(raced)
+        refreshed_count += len(raced)
+        refreshed_ids.extend(str(o.id) for o in raced)
+        stats_codes.update(raced_codes)
+        new_order_ids.extend(str(o.id) for o in order_docs)
 
         # Update order counts on matched watches
         ref_counts: dict[str, int] = {}
         for o in order_docs:
             ref_counts[o.reference] = ref_counts.get(o.reference, 0) + 1
-        await Watch.get_motor_collection().bulk_write(
-            [UpdateMany({"reference": ref}, {"$inc": {"order_count": count}}) for ref, count in ref_counts.items()],
-            ordered=False,
-        )
+        if ref_counts:
+            await Watch.get_motor_collection().bulk_write(
+                [UpdateMany({"reference": ref}, {"$inc": {"order_count": count}}) for ref, count in ref_counts.items()],
+                ordered=False,
+            )
 
-        if dispatch_alerts:
+        if dispatch_alerts and order_docs:
             await dispatch_new_listings_safe(new_order_ids, order_docs)
 
     # Build unmatched CSV and store in GridFS (expires after 30 min)

@@ -442,6 +442,13 @@ async def _start_background_jobs():
         _asyncio.create_task(parser_audit_loop())
     except Exception as e:
         logger.warning(f"Startup: parser audit not scheduled: {e}")
+    # Daily clean-up of duplicate live offers (OFFER_COLLAPSE_MODE: off by default, dry_run, apply).
+    try:
+        import asyncio as _asyncio
+        from app.services.offer_dedupe import collapse_loop
+        _asyncio.create_task(collapse_loop())
+    except Exception as e:
+        logger.warning(f"Startup: offer clean-up not scheduled: {e}")
     # Card thumbnails for watches saved with only a full-size image (the Market grid loaded
     # 1600 px photos into 236 px cards).
     try:

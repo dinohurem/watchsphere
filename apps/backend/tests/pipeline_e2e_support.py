@@ -315,9 +315,48 @@ async def contend_claims(keys: int) -> dict:
     return {"mine": mine}
 
 
+async def race_import(dealers: int, start_at: float, group: str, decorate: str, condition: str) -> dict:
+    """One import of ``dealers`` rows (one offer per dealer, the same line every process posts), started
+    at ``start_at`` so two processes load their dealers' offers at the same moment."""
+    from app.api.v1.endpoints import whatsapp
+    from app.db.session import close_mongo_connection, connect_to_mongo
+    from app.models.user import User
+    from app.models.watch import Watch
+    from app.models.whatsapp_import import WhatsAppImport
+
+    await connect_to_mongo()
+    if not await Watch.find_one({"ws_code": "126610LN"}):
+        try:
+            await Watch(brand="Rolex", model="Submariner", reference="126610LN", ws_code="126610LN",
+                        dealer_id="x", status="active").insert()
+        except Exception:
+            pass  # the other process seeded it first
+    rows = [{
+        "Nachrichten Art": "WTS", "Marke": "Rolex", "WS-Code": "126610LN", "Monat/Jahr": "11/26",
+        "Standort": "HK", "Zustand": condition, "Bemerkungen": "", "Preis": "105.000 HKD",
+        "Nummer": f"+8521234{i:04d}", "Gruppe": group, "Nachricht gepostet am": "26.11.26 12:13:00",
+        "_import": {"match_method": "exact", "source_text": f"{decorate}126610LN n11 105k hkd", "source_group": group},
+    } for i in range(dealers)]
+    admin = User.model_construct(email="a@b.c", name="A", role="admin")
+    admin.id = "e2e-admin"
+    rec = WhatsAppImport(filename=f"{group}.csv", group_name=group, imported_by="a", imported_by_name="a")
+    await rec.insert()
+    while time.time() < start_at:
+        await asyncio.sleep(0.001)
+    t0 = time.time()
+    res = await whatsapp.import_order_rows(rows, [k for k in rows[0] if not k.startswith("_")], rec, admin,
+                                           require_phone=True, dispatch_alerts=False, guard=False)
+    out = {"new": len(res["new_order_ids"]), "refreshed": res["refreshed_orders"], "seconds": time.time() - t0}
+    await close_mongo_connection()
+    return out
+
+
 def main(argv: list[str]) -> None:
     cmd, db_name = argv[1], argv[2]
-    if cmd == "run":
+    if cmd == "race-import":
+        prepare_env(db_name, 1, 1)
+        result = asyncio.run(race_import(int(argv[3]), float(argv[4]), argv[5], argv[6] if argv[6] != "-" else "", argv[7]))
+    elif cmd == "run":
         processes, workers, parse, cpu_ms, groups, rounds = (int(x) for x in argv[3:9])
         kill_after = float(argv[9]) if len(argv) > 9 else 0
         prepare_env(db_name, processes, workers, parse, cpu_ms)

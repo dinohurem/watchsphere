@@ -149,6 +149,12 @@ class Settings(BaseSettings):
     # The WS codes stored on orders (distinct over the orders collection) are cached this long.
     ORDER_SPELLINGS_CACHE_SECONDS: int = 120
     # Daily audit of the imported offers against their dealer lines (app/services/parser_audit.py)
+    # Daily clean-up of duplicate live offers (offer_dedupe.collapse_duplicates), in the worker:
+    #   off      - nothing runs (default)
+    #   dry_run  - counts and samples are logged, nothing changes
+    #   apply    - older duplicates are set to expired + superseded_by (reversible, nothing is deleted)
+    OFFER_COLLAPSE_MODE: str = "off"
+    OFFER_COLLAPSE_HOUR_UTC: int = 4
     PARSER_AUDIT_ENABLED: bool = True
     PARSER_AUDIT_HOUR_UTC: int = 6
     PARSER_AUDIT_HOURS: float = 24
