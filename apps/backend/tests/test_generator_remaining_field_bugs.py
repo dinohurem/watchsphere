@@ -32,6 +32,8 @@ CATALOG = "\n".join([
     _w("116518LN Meteorite", "116518LN"),
     _w("W2BB0034", "W2BB0034", "Cartier"),
     _w("RM47", "RM47", "Richard Mille"),
+    _w("5167R", "5167R-001", "Patek Philippe"),
+    _w("WSTA0030", "WSTA0030", "Cartier"),
     _w("126610LV", "126610LV"),
     _w("126610LN", "126610LN"),
     _w("RM030", "RM030", "Richard Mille"),
@@ -225,6 +227,18 @@ def test_reference_digits_before_a_currency_word_are_no_price():
 def test_price_glued_to_currency_on_own_line(price, exp):
     r = get(f"Omega 329.30.44.51.04.001\n{price}", "329.30.44.51.04.001")
     assert r["Preis"] == exp
+
+
+def test_price_line_of_two_glued_prices_is_not_a_foreign_watch():
+    # '618000hkd    78800USDT' is the price of the line above, not another watch's listing
+    r = get("5167R  naked  55*****\n618000hkd    78800USDT", "5167R")
+    assert r["Preis"] == "618,000 HKD"
+    assert "618000hkd" in r["Original Text"]
+
+
+def test_glued_hkd_price_on_its_own_line():
+    r = get("wsta0030 2021 used full set\n17000hkd", "WSTA0030")
+    assert (r["Monat/Jahr"], r["Preis"]) == ("2021", "17,000 HKD")
 
 
 # --- bug 5: RM with a space ---

@@ -3360,6 +3360,12 @@ _BARE_REF_NUMBER_RE = re.compile(r"(?<![\w.,$/\-])(?:\d{5,8}[A-Za-z]{0,3}|\d{2,3
 _WRITTEN_YEAR_RE = re.compile(r"(?<![\w.])(?:(?:19|20)\d\d|\d{2})\s?(?:y|yr|yrs|year|years)(?![a-z])", re.I)
 
 
+_AMOUNT_WITH_CURRENCY_RE = re.compile(
+    r"(?<![\w.,/\-])\d[\d.,]*[ \t]?[km]?[ \t]?(?:hkd|usdt|usd|eur|aed|rmb|cny|chf|sgd|gbp)(?![a-z])"
+    # not when the currency is the prefix of the amount behind it ('103558  HKD1,871,000')
+    r"(?![ \t]*[:=]?[ \t]*\d[\d.,]*(?:[ \t]?[km])?(?![\d.,a-z]))", re.I)
+
+
 def _has_foreign_ref_token(line: str) -> bool:
     """The line carries a reference of its own that the catalogue does not know: a letter+digit token
     ('31693/206G-8738', 'HPI01784') or a bare reference number left once prices and dates are masked out
@@ -3367,7 +3373,8 @@ def _has_foreign_ref_token(line: str) -> bool:
     line = _WRITTEN_YEAR_RE.sub(" ", line)       # '2025year', '22years', '18y' are years, not references
     if _has_reflike_token(line) or _RM_TOKEN_RE.search(_normalize_hyphens(_clean_text(line))):
         return True
-    masked = _mask_prices_and_dates(_normalize_hyphens(_clean_text(line)))
+    # '618000hkd 78800USDT': two prices written one behind the other, no reference among them
+    masked = _mask_prices_and_dates(_AMOUNT_WITH_CURRENCY_RE.sub(" ", _normalize_hyphens(_clean_text(line))))
     # A bare number is a reference only when the line has its price elsewhere ('*11.200*' or '124060' alone
     # is the price of the line above).
     return any(_line_has_price(masked[:m.start()] + " " + masked[m.end():] + " " + line.replace(m.group(0), " "))
@@ -3531,10 +3538,14 @@ def split_message_into_listings(content: str, watch_index: dict) -> tuple[str, l
         return kind, texts
     out: list[str] = []
     for t in texts:
-        # A watch whose own line has no price stays a (price-less) listing: the price of another watch's
-        # line is never its price.
-        out.append(without_foreign_lines(t, watch_index))
-    return kind, out or texts
+        clean = without_foreign_lines(t, watch_index)
+        if len(texts) > 1 and clean is not t and not any(_line_priced(l) for l in clean.split("\n")) \
+                and any(_line_priced(l) for l in t.split("\n")):
+            continue          # one of several blocks whose only price was another watch's line
+        # A lone watch whose own line has no price stays a (price-less) listing: the price of another
+        # watch's line is never its price.
+        out.append(clean)
+    return kind, out or [without_foreign_lines(t, watch_index) for t in texts]
 
 
 _DATE_ONLY_LINE_RE = re.compile(
