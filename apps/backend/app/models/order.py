@@ -155,6 +155,10 @@ class Order(Document):
     # Set by the duplicate clean-up: this offer is an older reading of the same dealer line; the
     # offer with this id replaced it. Never matched by an import again.
     superseded_by: Optional[str] = None
+    # Fingerprint of an imported offer at insert (dealer + side + WS code + line + year + price): unique, so
+    # two imports racing to insert the same dealer line cannot both succeed. Set on insert only. The unique partial index is created by
+    # ``ensure_dedupe_index`` at startup (not in Settings.indexes: mongomock cannot do partial indexes).
+    dedupe_key: Optional[str] = None
 
     # Timestamps
     created_at: datetime = Field(default_factory=datetime.utcnow)

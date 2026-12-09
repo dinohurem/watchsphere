@@ -15,9 +15,11 @@ replaces the old one (kept in ``price_history``). An imported offer expires 10 d
 Both are switched by ``OFFER_GUARD_ENABLED`` / ``OFFER_EXPIRY_ENABLED`` (env).
 """
 import asyncio
+import hashlib
 import logging
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from statistics import median
@@ -75,15 +77,72 @@ def offer_key(order_type: str, ws_code: str, phone: str, month_year: str, condit
 
 
 _INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+_NOISE = re.compile(r"[^\w]|_", re.UNICODE)  # everything that is not a letter or a digit
 
 
 def line_key(text: Optional[str]) -> str:
-    """The dealer's line, compared as written: case, spacing and invisible characters ignored.
+    """The dealer's line, compared by what it says: case, spacing, emoji, decoration and punctuation
+    are ignored; letters and digits (price, year, card month, variant words) are all kept.
 
     This is the identity of an offer: the same dealer posting the same line again (in the same
-    group, another group, or an hourly repost) is the same offer."""
-    t = _INVISIBLE.sub("", text or "").lower()
-    return re.sub(r"[\s\xa0]+", " ", t).strip()
+    group, another group, or an hourly repost) is the same offer, whatever emoji or bullet one
+    group put in front of it. Different price, year/month or variant text is a different line.
+    Dec 2026: 2,723 duplicate combinations differed only in emoji/decoration."""
+    t = unicodedata.normalize("NFKC", _INVISIBLE.sub("", text or "")).lower()
+    return " ".join(_NOISE.sub(" ", t).split())
+
+
+def own_line_key(text: Optional[str], price: Optional[float] = None, year: Optional[int] = None) -> str:
+    """Line key of the line an offer came from. Offers imported before the source text was cut to the
+    offer's own line (#141) hold the whole message; its own line is the one line that still supports
+    the offer's price and year. Several or no such line: the whole text, as before."""
+    lines = [ln for ln in (text or "").split("\n") if ln.strip()]
+    if len(lines) > 1:
+        own = [ln for ln in lines if price and reading_matches_line(price, year, ln)]
+        if len(own) == 1:
+            return line_key(own[0])
+    return line_key(text)
+
+
+_UNWORN_WORDS = re.compile(
+    r"(?<![\w])(unworn|un-worn|new|brand new|nos|bnib|fresh|stickered|sealed|unsized|retail ready)(?![\w])", re.I)
+_USED_WORDS = re.compile(r"(?<![\w])(used|pre-owned|preowned|worn|polished|like new)(?![\w])", re.I)
+
+
+def identity_condition(text: Optional[str], stored: Optional[str]) -> str:
+    """The condition that distinguishes two pieces of one watch, lower case or "".
+
+    The stored condition is a reading: the generator infers it (an unlabelled line becomes Unworn or
+    Used depending on group, section and card date), so the same line read in two groups differs.
+    Only a condition the dealer wrote on that very line tells two pieces apart. Without a text (a
+    hand-made CSV) or with a whole message (not one piece's line) the stored value is all there is."""
+    t = (text or "").strip()
+    if not t or "\n" in t:
+        return (stored or "").strip().lower()
+    used = _USED_WORDS.search(t)
+    unworn = _UNWORN_WORDS.search(re.sub(r"like new", " ", t, flags=re.I))
+    if used and not unworn:
+        return "used"
+    if unworn and not used:
+        return "unworn"
+    if used and unworn:
+        return "used" if used.start() < unworn.start() else "unworn"
+    return ""
+
+
+def dedupe_key(order_type: str, ws_code: str, phone: str, line: str, month_year: str,
+               price: Optional[float], currency: Optional[str]) -> Optional[str]:
+    """The fingerprint a NEW offer is inserted with (unique index on ``orders.dedupe_key``): two imports
+    racing to insert the same dealer line collide on it instead of both inserting. No price change of a
+    line is ever blocked by it: it is written on insert only and an existing offer is updated by line.
+    None without a line (hand-made CSV rows have nothing to fingerprint)."""
+    if not line:
+        return None
+    raw = "|".join([
+        str(order_type).lower(), (ws_code or "").strip().upper(), (phone or "").replace(" ", "").strip(), line,
+        (month_year or "").strip().lower(), str(round(price or 0)), (currency or "").upper(),
+    ])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 _NUM_RE = re.compile(r"(\d[\d.,]*)\s*([kKmM\u4e07]?)(?![\d])")
