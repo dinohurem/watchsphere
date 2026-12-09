@@ -140,3 +140,68 @@ def test_bare_price_line_below_is_not_a_foreign_reference():
     rows = run("Rolex Submariner No Date 126610LN\nNew Whitetag Full Sticker\nFull Set\n*11.200*", )
     r = rows["126610LN"]
     assert r["Preis"].startswith("11,200") or r["Preis"].startswith("11.200") or "11200" in r["Preis"].replace(",", "")
+
+
+# A continuation line of the SAME listing that glues a word to its price with a full stop ('full set.11700USD')
+# is not another watch's line: its year and price stay with the watch (regression of the Dec 2026 fix).
+CONT_CATALOG = "\n".join([_w("7120G", "7120G-001", "Patek Philippe"), _w("103949", "103949", "Bulgari")])
+
+
+@pytest.mark.parametrize("text,code,date,price", [
+    ("Patek Philippe 7120G-001\nManual mechanical 31mm\n13 year full set.11700USD", "7120G", "2013", "11,700 USD"),
+    ("Bulgari/\n103949 quartz steel 33 snake watch\n25 year full set extended warranty color 99 new base "
+     "film.6300USD", "103949", "2025", "6,300 USD"),
+])
+def test_continuation_line_with_word_dot_price_stays_with_the_watch(monkeypatch, text, code, date, price):
+    global CATALOG
+    saved = CATALOG
+    CATALOG = saved + "\n" + CONT_CATALOG
+    try:
+        row = run(text)[code]
+    finally:
+        CATALOG = saved
+    assert row["Monat/Jahr"] == date
+    assert row["Preis"] == price
+
+
+def test_word_dot_amount_is_not_a_reference_token():
+    assert not svc._has_reflike_token("13 year full set.11700USD")
+    assert svc._has_reflike_token("Used L8.115.4.71.6 26y 8400hkd")
+    assert svc._has_reflike_token("New WBY111B.BA0042 26y 15400hkd")
+
+
+DATE_LINE_CATALOG = "\n".join([
+    _w("126710BLNR Oys", "126710BLNR", oem=["126710BLNR-0001"]), _w("15551ST Grey", "15551ST", "Audemars Piguet"),
+    _w("126502", "126502"), _w("15510ST Black", "15510ST", "Audemars Piguet"),
+    _w("7043/250G", "7043/250G-001", "Patek Philippe"), _w("RM055 White Ceramic", "RM055", "Richard Mille"),
+    _w("128238A Ombre Green", "128238A")])
+
+
+@pytest.mark.parametrize("text,code,date,price", [
+    ("❄126710 Blnr Oys\n$ 129000 N11X2", "126710BLNR Oys", "11/26", "129,000 HKD"),
+    ("2⃣ 15551ST grey\n2023fullset HKD383000", "15551ST Grey", "2023", "383,000 HKD"),
+    ("126502-0001 琺瑯盤 Bailang Plate\n2026/N12 HKD:1890000 3-4day To HK", "126502", "12/26", "1,890,000 HKD"),
+    ("AP\n⌚15510ST black\nhkd 385000\nHK in stock\n2026/n10 new", "15510ST Black", "10/26", "385,000 HKD"),
+    ("7043/250G-001, blue\n2026/N11 501000 reconfirm", "7043/250G", "11/26", "501,000 HKD"),
+    ("RM 055 white ceramic\n2017full set 315k usdt", "RM055 White Ceramic", "2017", "315,000 USD"),
+    ("128238A ombre green\n2026-N12     410000HKD", "128238A Ombre Green", "12/26", "410,000 HKD"),
+])
+def test_date_line_under_the_watch_stays_with_it(text, code, date, price):
+    """Real production lines: the watch's own next line starts with its year/month ('2023fullset',
+    '2026/N12', 'N11X2' = month 11, two pieces) and carries the price. Not another watch's line."""
+    global CATALOG
+    saved = CATALOG
+    CATALOG = saved + "\n" + DATE_LINE_CATALOG
+    try:
+        row = run(text)[code]
+    finally:
+        CATALOG = saved
+    assert (row["Monat/Jahr"], row["Preis"]) == (date, price)
+
+
+@pytest.mark.parametrize("token,is_date", [
+    ("2023fullset", True), ("2026/N12", True), ("2015-18naked", True), ("Used12/2019", True), ("N11X2", True),
+    ("126710BLNR", False), ("5377PT/12/9WU", False), ("HPI01784", False), ("31693/206G-8738", False),
+    ("IW2020A", False), ("W2CA0002", False)])
+def test_date_or_quantity_token(token, is_date):
+    assert svc._date_or_quantity_token(token) is is_date

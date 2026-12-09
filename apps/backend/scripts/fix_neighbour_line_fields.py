@@ -37,7 +37,7 @@ from typing import Any, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-SAMPLE_SIZE = 30
+SAMPLE_SIZE = int(os.environ.get("FIX_SAMPLE_SIZE", "30"))
 BATCH = 500
 
 
