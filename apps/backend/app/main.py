@@ -395,7 +395,11 @@ async def _start_background_jobs():
     # and start the worker for anything still waiting.
     try:
         import asyncio as _asyncio
+        from app.services import pipeline_multi
         from app.services.pipeline import queue_poll_loop, recover_interrupted_uploads
+        if pipeline_multi.enabled():
+            # PIPELINE_PROCESSES > 1: this process supervises; child processes drain the queue.
+            await pipeline_multi.ensure_indexes()
         _asyncio.create_task(recover_interrupted_uploads())
         # Uploads queued by the API-only process (PROCESS_ROLE=api) are picked up from MongoDB.
         _asyncio.create_task(queue_poll_loop())
@@ -452,13 +456,18 @@ async def _flush_market_stats():
     await shutdown_flush()
 
 
+async def _stop_pipeline_children():
+    from app.services import pipeline_multi
+    await pipeline_multi.shutdown()
+
+
 app = Starlette(
     routes=[
         Mount('/socket.io', app=socket_app),
         Mount('/', app=fastapi_app),
     ],
     on_startup=[startup],
-    on_shutdown=[_flush_market_stats, close_mongo_connection],
+    on_shutdown=[_stop_pipeline_children, _flush_market_stats, close_mongo_connection],
 )
 
 # Add CORS middleware to the outer Starlette app so preflight OPTIONS requests

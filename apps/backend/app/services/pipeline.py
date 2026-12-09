@@ -32,6 +32,8 @@ from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 from beanie.odm.bulk import BulkWriter
 from pymongo import UpdateOne
 
+from app.services import pipeline_multi
+
 logger = logging.getLogger(__name__)
 
 DISCARD_TTL_DAYS = 30
@@ -1138,16 +1140,21 @@ def _group_lock(group_name: str) -> asyncio.Lock:
     return _group_locks[key]
 
 
-async def process_upload(upload_id: str) -> dict:
+async def process_upload(upload_id: str, leased: bool = False) -> dict:
     """Process one stored upload. Safe to call more than once (status-guarded).
 
     Waits for a free slot and for the group's other upload *before* claiming, so
-    queued uploads stay ``received`` (not ``processing``) until their turn."""
+    queued uploads stay ``received`` (not ``processing``) until their turn.
+    With several pipeline processes the group's other upload is excluded by a lease in MongoDB
+    (``leased``: the caller already holds it, as the drain does)."""
     from app.models.pipeline import PipelineUpload
 
     doc = await PipelineUpload.get_motor_collection().find_one({"_id": ObjectId(upload_id)}, {"group_name": 1})
     if not doc:
         return {"skipped": True}
+    if pipeline_multi.enabled() and not leased:
+        async with pipeline_multi.group_lease(doc["group_name"]), _group_lock(doc["group_name"]), _slot():
+            return await _process_one(upload_id)
     async with _group_lock(doc["group_name"]), _slot():
         return await _process_one(upload_id)
 
@@ -1164,7 +1171,7 @@ async def _process_one(upload_id: str) -> dict:
     if not claimed:
         return {"skipped": True}
     _claimed_here.add(upload_id)
-    heartbeat = asyncio.create_task(_heartbeat(upload_id))
+    heartbeat = asyncio.create_task(_heartbeat(upload_id, claimed.get("group_name")))
     t0 = time.monotonic()
     upload = await PipelineUpload.get(ObjectId(upload_id))
     try:
@@ -1206,8 +1213,9 @@ async def _process_one(upload_id: str) -> dict:
         _claimed_here.discard(upload_id)
 
 
-async def _heartbeat(upload_id: str) -> None:
-    """Mark the upload as alive while this instance processes it."""
+async def _heartbeat(upload_id: str, group_name: Optional[str] = None) -> None:
+    """Mark the upload as alive while this instance processes it (and, with several pipeline
+    processes, keep its group lease and message claims from expiring)."""
     from app.models.pipeline import PipelineUpload, UploadStatus
 
     while True:
@@ -1217,6 +1225,8 @@ async def _heartbeat(upload_id: str) -> None:
                 {"_id": ObjectId(upload_id), "status": UploadStatus.PROCESSING.value},
                 {"$set": {"heartbeat_at": datetime.utcnow()}},
             )
+            if pipeline_multi.enabled() and group_name:
+                await pipeline_multi.renew(group_name, upload_id)
         except Exception as exc:  # a missed beat only risks a duplicate run, never a lost one
             logger.warning("pipeline: heartbeat for %s failed: %s", upload_id, str(exc)[:200])
 
@@ -1238,6 +1248,9 @@ def kick_processing() -> None:
     global _drain_task
     if not runs_pipeline():
         return
+    if pipeline_multi.enabled() and not pipeline_multi.is_child():
+        pipeline_multi.wake()  # the supervisor starts the child processes
+        return
     if _drain_task is None or _drain_task.done():
         _drain_task = asyncio.create_task(_drain_received())
 
@@ -1246,6 +1259,8 @@ async def _next_upload(seen: set[str]):
     """The next waiting upload whose group no other worker is processing."""
     from app.models.pipeline import PipelineUpload, UploadStatus
 
+    if pipeline_multi.enabled():
+        return await pipeline_multi.next_upload(seen, _active_groups)  # leases the group
     query: dict[str, Any] = {"status": UploadStatus.RECEIVED.value, "attempts": {"$lt": MAX_ATTEMPTS},
                              "_id": {"$nin": [ObjectId(i) for i in seen]}}
     if _active_groups:
@@ -1260,9 +1275,26 @@ async def _next_upload(seen: set[str]):
 
 
 async def _drain_received() -> None:
+    seen: set[str] = set()
+    paused = await _drain_workers(seen)
+    if paused:
+        logger.warning("pipeline: processing paused (%s); trying again in %d min",
+                       paused, PAUSE_RETRY_SECONDS // 60)
+        _schedule_retry()
+    elif await _waiting_count(seen):
+        # Uploads that arrived while the last workers finished: go again.
+        kick_later()
+    else:
+        _schedule_idle_release()
+
+
+async def _drain_workers(seen: set[str]) -> Optional[str]:
+    """Run the workers until nothing is waiting and nobody is busy. Returns the reason processing
+    paused, or None. (A pipeline child calls this directly; see pipeline_multi.child_main.)"""
     from app.core.config import settings
 
-    seen: set[str] = set()  # each upload is tried once per drain; never spin on one
+    cross = pipeline_multi.enabled()
+    # ``seen``: each upload is tried once per drain; never spin on one
     state = {"paused": None}
     # One worker picks at a time and marks its upload taken before the next one asks. Without this
     # all workers got the same upload and waited on its group lock for the whole run: 8 workers
@@ -1283,7 +1315,9 @@ async def _drain_received() -> None:
                     return
                 upload = await _next_upload(seen)
                 if upload is None:
-                    if pool["busy"] == 0:
+                    # With several processes a waiting upload may only be blocked by another process's
+                    # group lease: keep polling (cheaply) instead of ending the drain.
+                    if pool["busy"] == 0 and not (cross and await _waiting_count(seen)):
                         pool["done"] = True
                         return
                 else:
@@ -1295,7 +1329,7 @@ async def _drain_received() -> None:
                 await asyncio.sleep(QUEUE_POLL_SECONDS)
                 continue
             try:
-                result = await process_upload(upload_id)
+                result = await (process_upload(upload_id, leased=True) if cross else process_upload(upload_id))
             except Exception as exc:  # process_upload records failures itself; this is the DB going away
                 # The worker stays: one that left never came back for the rest of the drain.
                 logger.exception("pipeline: worker could not process %s: %s", upload_id, exc)
@@ -1304,19 +1338,13 @@ async def _drain_received() -> None:
             finally:
                 pool["busy"] -= 1
                 _active_groups.discard(upload.group_name)
+                if cross:  # after the status was written: the group's next upload may start now
+                    await pipeline_multi.release_lease(upload.group_name)
             if isinstance(result, dict) and result.get("paused"):
                 state["paused"] = result["paused"]
 
     await asyncio.gather(*(worker() for _ in range(max(1, settings.PIPELINE_WORKERS))))
-    if state["paused"]:
-        logger.warning("pipeline: processing paused (%s); trying again in %d min",
-                       state["paused"], PAUSE_RETRY_SECONDS // 60)
-        _schedule_retry()
-    elif await _waiting_count(seen):
-        # Uploads that arrived while the last workers finished: go again.
-        kick_later()
-    else:
-        _schedule_idle_release()
+    return state["paused"]
 
 
 IDLE_RELEASE_SECONDS = 300
@@ -1746,17 +1774,28 @@ async def _process_claimed(upload) -> dict:
     seen = await _seen_keys([k for k in keys if k])
     # The same list arrives in 5-20 groups within minutes and the uploads run side by side: a
     # message another worker is parsing right now waits for that run instead of being parsed again.
+    # With several pipeline processes the claim lives in MongoDB (pipeline_multi.claim_keys).
+    cross = pipeline_multi.enabled()
+    candidates = list(dict.fromkeys(k for k in keys if k and k not in seen))
+    if cross:
+        held_by_others = await pipeline_multi.claim_keys(candidates, str(upload.id))
+        # A run that finished between our read of the seen messages and the claim: its messages are reposts now.
+        seen |= await _seen_keys([k for k in candidates if k not in held_by_others])
+    else:
+        held_by_others = {k for k in candidates if k in _inflight}
     mine: dict[str, _Claim] = {}
     fresh, reposts, waits = [], [], []
     for m, k in zip(messages, keys):
         if k and k in seen:
             reposts.append(m)
-        elif k and k not in mine and k in _inflight:
-            waits.append((m, _inflight[k]))
+        elif k and k not in mine and k in held_by_others:
+            waits.append((m, k, _inflight.get(k)))
         else:
             fresh.append(m)
             if k and k not in mine:
-                mine[k] = _inflight[k] = _Claim()
+                mine[k] = _Claim()
+                if not cross:
+                    _inflight[k] = mine[k]
     loaded: dict[str, Any] = {}
     new_ids: list[str] = []
     timing = stats.setdefault("timing", {})
@@ -1782,17 +1821,28 @@ async def _process_claimed(upload) -> dict:
             c.done.set()
             if _inflight.get(k) is c:
                 del _inflight[k]
+        if cross:
+            # every key claimed above, also the ones found to be reposts after claiming
+            await pipeline_multi.release_claims([k for k in candidates if k not in held_by_others], str(upload.id))
 
     stats["reposts_waited"] = len(waits)
     if waits:
         done_by_other, parse_now = [], []
         t = time.monotonic()
-        for m, claim in waits:
-            try:
-                await asyncio.wait_for(claim.done.wait(), INFLIGHT_WAIT_SECONDS)
-            except asyncio.TimeoutError:
-                pass
-            (done_by_other if claim.ok else parse_now).append(m)
+        if cross:
+            # The other run saved its messages as seen before it released the claim; a claim that
+            # is gone without that means the run failed or died, and this run reads the message.
+            await pipeline_multi.wait_released([k for _, k, _ in waits], INFLIGHT_WAIT_SECONDS)
+            done_keys = await _seen_keys([k for _, k, _ in waits])
+            for m, k, _ in waits:
+                (done_by_other if k in done_keys else parse_now).append(m)
+        else:
+            for m, _, claim in waits:
+                try:
+                    await asyncio.wait_for(claim.done.wait(), INFLIGHT_WAIT_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+                (done_by_other if claim.ok else parse_now).append(m)
         timing["wait_other_runs"] = time.monotonic() - t
         refreshed, reparse = await _refresh_reposts(done_by_other)
         stats["reposts_refreshed_offers"] += refreshed
@@ -1885,7 +1935,16 @@ async def _remember(messages: list[dict]) -> None:
             ops.append(UpdateOne({"key": k}, {"$set": {"key": k, "sender": m["sender"], "last_at": m["ts"],
                                                        "expires_at": now + timedelta(days=SEEN_DAYS)}}, upsert=True))
     if ops:
-        await PipelineSeenMessage.get_motor_collection().bulk_write(ops, ordered=False)
+        from pymongo.errors import BulkWriteError
+
+        try:
+            await PipelineSeenMessage.get_motor_collection().bulk_write(ops, ordered=False)
+        except BulkWriteError as exc:
+            # Two runs saving the same repost at once: one upsert loses the race on the unique key.
+            # More processes make that likelier; trying again finds the document and updates it.
+            if any(e.get("code") != 11000 for e in (exc.details or {}).get("writeErrors", [])):
+                raise
+            await PipelineSeenMessage.get_motor_collection().bulk_write(ops, ordered=False)
 
 
 def _line_keys(text: Optional[str]) -> set[str]:

@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 from statistics import median as _median
 from typing import Iterable, Optional
 
-from pymongo import UpdateOne
+from pymongo import DeleteOne, UpdateOne
 
 from app.core.market_constants import LIST_PRICE_COUNTRIES, PERIOD_DAYS
 from app.services.fx import convert, load_rates
@@ -660,18 +660,74 @@ async def _recompute_off_loop(codes: list[str]) -> None:
     await recompute_for(codes)
 
 
-async def flush_dirty() -> int:
-    """Recompute every dirty code once. On failure the codes go back into the dirty set."""
+DIRTY_COLLECTION = "market_stats_dirty"
+PUSH_SECONDS = 15   # a pipeline child hands its dirty codes to the database this often
+
+
+def _dirty_collection():
+    from app.models.market_stats import WatchMarketStats
+
+    return WatchMarketStats.get_motor_collection().database[DIRTY_COLLECTION]
+
+
+async def push_dirty() -> int:
+    """Pipeline child (PIPELINE_PROCESSES > 1): hand this process's dirty codes to the database; the
+    parent's flush task recomputes the union of all children. On failure the codes stay in the set."""
     if not _dirty:
         return 0
     codes = sorted(_dirty)
     _dirty.clear()
+    now = datetime.utcnow()
+    try:
+        await _dirty_collection().bulk_write(
+            [UpdateOne({"_id": c}, {"$set": {"at": now}}, upsert=True) for c in codes], ordered=False)
+    except Exception as exc:
+        _dirty.update(codes)
+        logger.warning("market_stats: handing %d dirty code(s) to the database failed, will retry: %s",
+                       len(codes), exc)
+        return 0
+    return len(codes)
+
+
+async def _pull_dirty() -> dict[str, datetime]:
+    """Parent: codes the children handed over ({code: marked at}); removed only after the recompute."""
+    docs = await _dirty_collection().find({}).limit(20000).to_list(None)
+    return {d["_id"]: d.get("at") for d in docs}
+
+
+async def _ack_dirty(pulled: dict) -> None:
+    """Remove handed-over codes unless a child marked them again meanwhile (its ``at`` changed)."""
+    if pulled:
+        await _dirty_collection().bulk_write(
+            [DeleteOne({"_id": c, "at": at}) for c, at in pulled.items()], ordered=False)
+
+
+async def flush_dirty() -> int:
+    """Recompute every dirty code once (this process's and, with PIPELINE_PROCESSES > 1, the ones the
+    pipeline children handed over). On failure the codes stay dirty and are tried again."""
+    from app.core.config import settings
+
+    pulled: dict = {}
+    if settings.PIPELINE_PROCESSES > 1:
+        try:
+            pulled = await _pull_dirty()
+        except Exception as exc:
+            logger.warning("market_stats: could not read the children's dirty codes: %s", exc)
+    if not _dirty and not pulled:
+        return 0
+    own = sorted(_dirty)
+    codes = sorted(set(own) | set(pulled))
+    _dirty.clear()
     try:
         await _recompute_off_loop(codes)
     except Exception as exc:
-        _dirty.update(codes)
+        _dirty.update(own)
         logger.exception("market_stats: deferred recompute of %d code(s) failed, will retry: %s", len(codes), exc)
         return 0
+    try:
+        await _ack_dirty(pulled)
+    except Exception as exc:  # the codes are recomputed again next time; harmless
+        logger.warning("market_stats: could not clear the handed-over dirty codes: %s", exc)
     logger.info("market_stats: recomputed %d dirty ws_code(s)", len(codes))
     return len(codes)
 
@@ -690,6 +746,24 @@ async def stats_flush_loop() -> None:
         while True:
             await asyncio.sleep(interval)
             await flush_dirty()
+    finally:
+        _flush_state["running"] = False
+
+
+async def stats_push_loop() -> None:
+    """Pipeline child: imports defer while this runs; the dirty codes go to the database every
+    PUSH_SECONDS and the parent's stats_flush_loop recomputes them (one recompute for all children)."""
+    import asyncio
+
+    from app.core.config import settings
+
+    if settings.MARKET_STATS_FLUSH_SECONDS <= 0:
+        return  # imports recompute right away in the child, as with one process
+    _flush_state["running"] = True
+    try:
+        while True:
+            await asyncio.sleep(PUSH_SECONDS)
+            await push_dirty()
     finally:
         _flush_state["running"] = False
 

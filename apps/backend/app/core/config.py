@@ -122,6 +122,19 @@ class Settings(BaseSettings):
     # one core; with this set, that many cores run matching while the API stays responsive.
     # 0 = run it in a thread of the web process, as before.
     PIPELINE_PARSE_PROCESSES: int = 0
+    # Pipeline processes (app/services/pipeline_multi.py). 1 = the drain runs in this process, exactly
+    # as before. N > 1: this process only supervises; it starts up to N child processes (spawn) while
+    # uploads wait, each one drains the queue, and a child exits after PIPELINE_CHILD_IDLE_SECONDS
+    # without work (nothing waiting = no child, no memory). One process uses one core (the GIL was the
+    # ceiling at ~1.0-1.3 vCPU); N children use N cores. PIPELINE_WORKERS and PIPELINE_PARSE_PROCESSES
+    # are TOTALS over all children (split evenly, each child gets at least 1 worker), so uploads in
+    # flight, AI calls in flight (AI_REVIEW_CONCURRENCY is per upload and mode) and matching processes
+    # stay what the two settings say, however many processes share them. Memory: each child is a full
+    # app process (about the size of today's single process without its matching pool); size the total
+    # as N x process + PIPELINE_PARSE_PROCESSES x matching process. N is capped at PIPELINE_WORKERS.
+    PIPELINE_PROCESSES: int = 1
+    # A pipeline child with nothing to do for this long exits (its memory goes back to the system).
+    PIPELINE_CHILD_IDLE_SECONDS: int = 300
     # What this process runs (Dec 2026: the pipeline shared one event loop with the API and held
     # requests for 5-30 s):
     #   all    - API and every background job (one service, as before)
