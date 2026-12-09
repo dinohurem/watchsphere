@@ -1157,7 +1157,7 @@ _LEADING_SYMBOLS_RE = re.compile(r'^[\s*\-–—>|:;,.~=_+#!]+')
 # "Ref 126333", "Ref. 126333", "ref: 126333", "Reference no. 5711/1A"
 _REF_LABEL_RE = re.compile(r'(?<![a-z])ref(?:erence)?\.?\s*(?:no\.?|nr\.?|number|#)?\s*[:#.]?\s*', re.IGNORECASE)
 # One complete reference token: '4300V/220G-H151', '228349rbr-0036', '15210OR.OO.A056KB.01'
-_REF_TOKEN_RE = re.compile(r'[A-Za-z]{0,5}\d{2,6}[A-Za-z]{0,8}(?:[/\-.][A-Za-z0-9]+)*')
+_REF_TOKEN_RE = re.compile(r'[A-Za-z]\d[A-Za-z]{2}\d{3,5}(?![A-Za-z0-9])|[A-Za-z]{0,5}\d{2,6}[A-Za-z]{0,8}(?:[/\-.][A-Za-z0-9]+)*')
 _CURRENCY_WORDS = r'(?:hkd|usdt|usd|eur|euro|gbp|chf|aed|sgd|jpy|cny|rmb|€|£|¥|\$)'
 _CURRENCY_AFTER_RE = re.compile(r'^[ \t]*(?:[kKmM]\b[ \t]*)?' + _CURRENCY_WORDS + r'(?![a-z])(?![ \t]*:?[ \t]*\d[\d,.]*(?:[ \t]?[kKmM])?(?![A-Za-z0-9]))', re.IGNORECASE)
 # Tokens that are dates, never references: 10-2026, 06/2026, 29/08/2026, N10/26, W10, 2025.
@@ -2270,7 +2270,7 @@ _PRICE_SPAN_RE = re.compile(
     re.IGNORECASE,
 )
 _DATE_SPAN_RE = re.compile(
-    r'(?<![A-Za-z0-9/\-.])(?:\d{1,2}[/\-.]\d{1,2}[/\-.](?:19|20)?\d{2}|\d{1,2}[/\-](?:20)?\d{2}'
+    r'(?<![A-Za-z0-9/\-.])(?<![rR][mM][ \t])(?:\d{1,2}[/\-.]\d{1,2}[/\-.](?:19|20)?\d{2}|\d{1,2}[/\-](?:20)?\d{2}'
     r'|[nNwW]\d{1,2}(?:[/\-](?:20)?\d{2})?y?)(?![A-Za-z0-9/\-])'
 )
 
@@ -2282,6 +2282,9 @@ def _mask_prices_and_dates(text: str) -> str:
     return _DATE_SPAN_RE.sub(blank, text)
 
 
+_RM_SPACE_RE = re.compile(r'(?<![A-Za-z0-9])(RM)[ \t](\d{2,3}(?:-\d{2})?)(?![0-9])', re.IGNORECASE)
+
+
 def match_watch(content: str, watch_index: dict, brand_hint: Optional[str] = None,
                 diag: Optional[dict] = None) -> list[dict]:
     """Match a single-line or full message content against the watch index.
@@ -2290,7 +2293,8 @@ def match_watch(content: str, watch_index: dict, brand_hint: Optional[str] = Non
     it narrows matches but never turns a real match into "not in database".
     Same-reference variants are resolved with the message's descriptor words;
     when the variant is open, all variants are returned (diag marks it unsure)."""
-    masked = _mask_prices_and_dates(_normalize_hyphens(content))
+    # 'RM 11-03' is the reference RM11-03 (written with a space; '11-03' is no date there)
+    masked = _mask_prices_and_dates(_RM_SPACE_RE.sub(r"\1\2", _normalize_hyphens(content)))
     content_lower = masked.lower()
     tokens = _clean_text(masked).lower().split()
 
@@ -2489,7 +2493,7 @@ def extract_month_year_from_text(content: str) -> Optional[str]:
             return m.group(0)
 
     # 6. MM/YY or MM/YYYY format: 09/25, 02/26
-    for m in re.finditer(r'(?<![\w/\-.])(\d{1,2})[/\-](\d{2}|(?:19|20)\d{2})(?![\w/\-])', content_lower):
+    for m in re.finditer(r'(?<![\w/\-.])(?<!rm )(\d{1,2})[/\-](\d{2}|(?:19|20)\d{2})(?![\w/\-])', content_lower):
         start = m.start()
         if start > 0 and content[start - 1] in ('$', '€', '£'):
             continue
@@ -2551,6 +2555,12 @@ _PRICE_CTX = r"(?:[.,]\d{3}|\s?(?:k|m|hkd|hk\$|usdt?|usd|eur|euros?|aed|rmb|cny|
 _PRICE_BEFORE = re.compile(r"(?:hk\$|hkd|usdt?|eur|euros?|aed|€|\$|£)\s*[:=\-]?\s*$", re.I)
 
 
+_CUR_THEN_AMOUNT_RE = re.compile(
+    r"[ \t]?(?:hk\$|hkd|usdt?|eur|euros?|aed|rmb|cny|€|£|\$)[ \t]*[:=\-]?[ \t]*"
+    r"(?:\d{1,3}(?:[.,]\d+)?[ \t]?[km](?![a-z0-9])|\d{1,3}(?:[.,]\d{3})+|\d{5,})(?![\d.,/\-])"
+    r"(?![ \t]?(?:hkd|usdt?|usd|eur|euros?|aed|rmb|cny|€|£|\$))", re.I)
+
+
 def _is_price_token(token: str, line: str) -> bool:
     """A 'reference' the extractor found that is really a price: '112' in '112,000$', '71500' in '71500 usdt', '336k'."""
     if re.fullmatch(r"\d[\d.,]*\s?[km]", token, re.I):
@@ -2558,13 +2568,19 @@ def _is_price_token(token: str, line: str) -> bool:
     for m in re.finditer(re.escape(token), line):
         if not token.isdigit():
             return False
+        if _CUR_THEN_AMOUNT_RE.match(line[m.end():]):
+            continue          # '103905 hkd 345k': the currency belongs to the amount behind it, '103905' is a reference
         if re.match(_PRICE_CTX, line[m.end():m.end() + 8], re.I) or _PRICE_BEFORE.search(line[max(0, m.start() - 8):m.start()]):
             return True
     return False
 
 
 _REF_SHAPES_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:\d{5,6}[A-Za-z]{1,6}|\d{4}/\d{1,4}[A-Za-z]{0,3}(?:-\d{3})?|\d{4}[A-Za-z]{1,3}(?:-\d{3})?)(?![A-Za-z0-9])")
+    r"(?<![A-Za-z0-9])(?:\d{2,4}(?:\.\d{1,4}){3,6}|\d{5,6}[A-Za-z]{1,6}|\d{4}/\d{1,4}[A-Za-z]{0,3}(?:-\d{3})?|\d{4}[A-Za-z]{1,3}(?:-\d{3})?)(?![A-Za-z0-9])")
+
+
+# '6800USD', '16100usdt', '12k' - an amount glued to its currency or unit is never a reference
+_GLUED_AMOUNT_RE = re.compile(r"\d+(?:usdt?|hkd|eur|aed|rmb|cny|k|m|u|y|yr|year|mm)", re.I)
 
 
 def _reference_tokens(text: str) -> list[str]:
@@ -2573,10 +2589,11 @@ def _reference_tokens(text: str) -> list[str]:
     out: list[str] = []
     for line in text.split("\n"):
         r = _extract_ref_from_line(line)
-        if r and len(re.sub(r"[^A-Za-z0-9]", "", r)) >= 4 and not _is_price_token(r, line):
+        if r and len(re.sub(r"[^A-Za-z0-9]", "", r)) >= 4 and not _is_price_token(r, line) \
+                and not _GLUED_AMOUNT_RE.fullmatch(r):
             out.append(r)
         for m in _REF_SHAPES_RE.findall(line):
-            if not re.fullmatch(r"\d+(?:usdt?|hkd|eur|aed|rmb|cny|k|m|u|y|yr|year|mm)", m, re.I):
+            if not _GLUED_AMOUNT_RE.fullmatch(m):
                 out.append(m)
     return out
 
@@ -3276,8 +3293,9 @@ def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -
     context. Two prices without their own year/reference ('126610LN / hkd 150k / usdt 19.2k': two
     currencies for one watch) stay ONE listing."""
     segs: list[tuple[int, str]] = []
+    foreign = {i for i, l in enumerate(lines) if _is_foreign_listing_line(l, watch_index)}
     for i, line in enumerate(lines):
-        if not _line_has_price(line):
+        if not _line_has_price(line) or i in foreign:
             continue
         pieces = [p for p in _SEG_SPLIT_RE.split(line) if p.strip()]
         priced = [p for p in pieces if _line_has_price(p)]
@@ -3303,7 +3321,7 @@ def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -
     if not (all(with_ref) or all(with_year)):
         return None
     seg_lines = {i for i, _ in segs}
-    context = [l for i, l in enumerate(lines) if i not in seg_lines]
+    context = [l for i, l in enumerate(lines) if i not in seg_lines and i not in foreign]
     ref_text = next((t for (i, t), has in zip(segs, with_ref) if has), None)
     watch_part = _strip_prices_and_years(ref_text, ref_of.get(segs[with_ref.index(True)][0], [])) if ref_text else ""
     out = []
@@ -3336,6 +3354,57 @@ def _has_reflike_token(line: str) -> bool:
                for m in _REFLIKE_RE.finditer(_normalize_hyphens(_clean_text(line))))
 
 
+_BARE_REF_NUMBER_RE = re.compile(r"(?<![\w.,$/\-])(?:\d{5,8}[A-Za-z]{0,3}|\d{2,3}\.\d{3}|(?!(?:19[5-9]|20[0-4])\d)\d{3,4}(?!\w))(?![\w.,/\-]*\d)(?![kKmM]\b)")
+
+
+_WRITTEN_YEAR_RE = re.compile(r"(?<![\w.])(?:(?:19|20)\d\d|\d{2})\s?(?:y|yr|yrs|year|years)(?![a-z])", re.I)
+
+
+_AMOUNT_WITH_CURRENCY_RE = re.compile(
+    r"(?<![\w.,/\-])\d[\d.,]*[ \t]?[km]?[ \t]?(?:hkd|usdt|usd|eur|aed|rmb|cny|chf|sgd|gbp)(?![a-z])"
+    # not when the currency is the prefix of the amount behind it ('103558  HKD1,871,000')
+    r"(?![ \t]*[:=]?[ \t]*\d[\d.,]*(?:[ \t]?[km])?(?![\d.,a-z]))", re.I)
+
+
+def _has_foreign_ref_token(line: str) -> bool:
+    """The line carries a reference of its own that the catalogue does not know: a letter+digit token
+    ('31693/206G-8738', 'HPI01784') or a bare reference number left once prices and dates are masked out
+    ('336259 2024 new 1.32m hkd', '140.032 22y HKD:640000', '6006405, 2014 ...')."""
+    line = _WRITTEN_YEAR_RE.sub(" ", line)       # '2025year', '22years', '18y' are years, not references
+    if _has_reflike_token(line) or _RM_TOKEN_RE.search(_normalize_hyphens(_clean_text(line))):
+        return True
+    # '618000hkd 78800USDT': two prices written one behind the other, no reference among them
+    masked = _mask_prices_and_dates(_AMOUNT_WITH_CURRENCY_RE.sub(" ", _normalize_hyphens(_clean_text(line))))
+    # A bare number is a reference only when the line has its price elsewhere ('*11.200*' or '124060' alone
+    # is the price of the line above).
+    return any(_line_has_price(masked[:m.start()] + " " + masked[m.end():] + " " + line.replace(m.group(0), " "))
+               for m in _BARE_REF_NUMBER_RE.finditer(masked))
+
+
+def _is_foreign_listing_line(line: str, watch_index: dict) -> bool:
+    """A line that is another watch's listing: no catalogue reference, but a reference of its own and a
+    price or a year. Such a line never donates year, month, price, condition or remarks to a neighbour."""
+    if detect_brand_header(line) or find_references(line, watch_index):
+        return False
+    if not _has_foreign_ref_token(line):
+        return False
+    return _line_priced(line) or bool(extract_year_from_line(line) or extract_month_year_from_text(line))
+
+
+def without_foreign_lines(text: str, watch_index: dict) -> str:
+    """``text`` without the lines of other, unknown watches (see _is_foreign_listing_line). Only when the
+    listing holds a catalogue reference line - a text without one is returned unchanged (it is routed to
+    'not in database' as it is)."""
+    lines = text.split("\n")
+    if len(lines) < 2:
+        return text
+    real = [l for l in lines if l.strip() and not detect_brand_header(l) and find_references(l, watch_index)]
+    if not real:
+        return text
+    kept = [l for l in lines if not _is_foreign_listing_line(l, watch_index)]
+    return "\n".join(kept) if len(kept) < len(lines) else text
+
+
 def _line_priced(line: str) -> bool:
     return _line_has_price(line) or bool(find_discount(line)) or bool(extract_price_from_line(line)[0])
 
@@ -3365,7 +3434,7 @@ def own_listing_lines(text: str, watch_index: dict) -> str:
     while start > 0 and (start - 1) not in priced:
         start -= 1
     others = [i for i in priced if not start <= i <= end]
-    if not any(_has_reflike_token(lines[i]) for i in others):
+    if not any(_has_foreign_ref_token(lines[i]) for i in others):
         return text
     return "\n".join(lines[start:end + 1])
 
@@ -3461,6 +3530,42 @@ def _block_list_offers(content: str, watch_index: dict) -> Optional[list[str]]:
 
 
 def split_message_into_listings(content: str, watch_index: dict) -> tuple[str, list[str]]:
+    """Split a message into listings (§3), each holding only its own watch's lines: lines of another,
+    unknown watch (own reference + price/year) never end up in a listing (Dec 2026: 2022 from the line of a
+    different watch two lines above)."""
+    kind, texts = _split_message_raw(content, watch_index)
+    if kind == "list":
+        return kind, texts
+    out: list[str] = []
+    for t in texts:
+        clean = without_foreign_lines(t, watch_index)
+        if len(texts) > 1 and clean is not t and not any(_line_priced(l) for l in clean.split("\n")) \
+                and any(_line_priced(l) for l in t.split("\n")):
+            continue          # one of several blocks whose only price was another watch's line
+        # A lone watch whose own line has no price stays a (price-less) listing: the price of another
+        # watch's line is never its price.
+        out.append(clean)
+    return kind, out or [without_foreign_lines(t, watch_index) for t in texts]
+
+
+_DATE_ONLY_LINE_RE = re.compile(
+    r"^[\W_]*(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s*|date\s*[:\-]?\s*|updated?\s*[:\-]?\s*|stock\s*list\s*|list\s*)*"
+    r"(?:\d{1,2}[/.\-]\d{1,2}[/.\-](?:19|20)?\d{2}|(?:19|20)\d{2}[/.\-]\d{1,2}[/.\-]\d{1,2})"
+    r"(?:[ ,T]+\d{1,2}:\d{2}(?::\d{2})?\s?(?:[ap]m)?)?[\W_]*$", re.I)
+
+
+def drop_date_header_lines(text: str) -> str:
+    """The dealer's posting date at the top of a list ('7/12/2026', '2026/12/02', 'Mon 08.12.2026') is
+    the date of the message, never the production date of a watch: a line that is only a full date is
+    removed (when other lines remain)."""
+    lines = text.split("\n")
+    if len(lines) < 2:
+        return text
+    kept = [l for l in lines if not _DATE_ONLY_LINE_RE.match(l.strip())]
+    return "\n".join(kept) if kept and len(kept) < len(lines) else text
+
+
+def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]:
     """Decide how a message splits into listings (§3).
 
     Counts the real references first:
@@ -3870,6 +3975,9 @@ def _discard_row(ctx: dict, text: str, reason: str) -> dict:
     return _finish_row(row, ctx, text, reason=reason, discard_reason=reason)
 
 
+_OFFER_REQUEST_RE = re.compile(r"\b(?:offer|send)\s+(?:me|us)\b|\bwatches\s+(?:under|below|up\s+to)\s+\d", re.I)
+
+
 def _route_listing(
     buckets: dict, ctx: dict, scope: str, matches: list[dict], diag: dict, *,
     line_level: bool, extracted_ref: Optional[str], brand_hint: Optional[str],
@@ -3902,6 +4010,10 @@ def _route_listing(
             return
         if _NON_WATCH_RE.search(scope):
             buckets["discarded"].append(_discard_row(ctx, scope, "Spare part, bag or jewellery"))
+            return
+        if not extracted_ref and _OFFER_REQUEST_RE.search(scope):
+            # 'Please offer me only watches under 11k': a request for offers, not a watch with a price
+            buckets["discarded"].append(_discard_row(ctx, scope, "Request for offers (no watch named)"))
             return
         row = _ctx_base_row(ctx, None, brand_hint or "")
         _fill_fields(row, scope, ctx, None, line_level=line_level, section_condition=section_condition,
@@ -4183,6 +4295,9 @@ def _build_row(
     return row
 
 
+_DOTTED_REF_RE = re.compile(r"(?<![\w.])\d{2,4}(?:\.\d{1,4}){3,}[A-Za-z]{0,3}(?![\w])")
+
+
 def _price_values_in_text(text: str) -> set[int]:
     """Every price the text actually states (currency-tagged, k/m, or a bare
     4+ digit number that is not part of a reference)."""
@@ -4208,6 +4323,11 @@ def _price_values_in_text(text: str) -> set[int]:
         r = _extract_ref_from_line(line)
         if r:
             masked_refs = masked_refs.replace(r, " ")
+    # Dotted brand references ('324.23.38.50.02.002') are not prices: their '02.002' tail read as 2,002 let an
+    # AI verdict "confirm" a price that was only a reference's digits.
+    for r in sorted(set(_reference_tokens(t)), key=len, reverse=True):
+        masked_refs = masked_refs.replace(r, " ")
+    masked_refs = _DOTTED_REF_RE.sub(" ", masked_refs)
     for m in re.finditer(r'(?<![\w/\-.])(\d[\d,.]*(?:\s?[kKmM](?![a-z]))?)(?![\w/\-])', masked_refs):
         raw = m.group(1)
         if len(re.sub(r'\D', '', raw)) < 4 and not re.search(r'[kKmM]$', raw):
@@ -4384,6 +4504,7 @@ def _process_messages_sync(
 
         before = {k: len(v) for k, v in buckets.items()}
         for _mode, section in sections:
+            section = drop_date_header_lines(section)
             sctx = {**ctx, "content": section}
             kind, texts = split_message_into_listings(section, watch_index)
             if kind == "list" or (kind == "single" and _is_stock_list_message(section)
