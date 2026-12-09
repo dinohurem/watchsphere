@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 COLLECTION = "ai_spend_daily"
 CACHE_SECONDS = 30          # 8 workers must not read Mongo on every batch
 BUDGET_REASON = "Not reviewed by the AI: daily AI budget reached"
+# The four AI steps; every call site reports under one of them (anything else is stored as "other").
+STEPS = ("review", "verify", "match", "image")
 
 # (day, spend, read at monotonic time) — record() also adds to it, so within one process the
 # check is exact and only other processes' spend is up to CACHE_SECONDS old.
@@ -82,20 +84,26 @@ def cost_usd(model: str, usage: Any) -> float:
             + out * price.get("out", 0)) / 1_000_000
 
 
-async def record(model: str, usage: Any) -> None:
-    """Add one call's tokens and dollars to today's document. Never raises into the caller."""
+def _key(name: Optional[str]) -> str:
+    return (name or "unknown").replace(".", "_").replace("$", "_")
+
+
+async def record(model: str, usage: Any, step: str = "other") -> None:
+    """Add one call's tokens and dollars to today's document, in total and under its step and model.
+    Never raises into the caller."""
     global _cache
     try:
         total_in, cached, out = _tokens(usage)
         cost = cost_usd(model, usage)
-        key = (model or "unknown").replace(".", "_").replace("$", "_")
+        step_key = step if step in STEPS else "other"
         day = _today()
-        await _collection().update_one(
-            {"_id": day},
-            {"$inc": {"calls": 1, "input_tokens": total_in, "cached_tokens": cached, "output_tokens": out,
-                      "cost_usd": cost, f"by_model.{key}.calls": 1, f"by_model.{key}.cost_usd": cost}},
-            upsert=True,
-        )
+        figures = {"calls": 1, "input_tokens": total_in, "cached_tokens": cached, "output_tokens": out,
+                   "cost_usd": cost}
+        inc = dict(figures)
+        for group, name in (("by_model", _key(model)), ("by_step", step_key)):
+            for field, value in figures.items():
+                inc[f"{group}.{name}.{field}"] = value
+        await _collection().update_one({"_id": day}, {"$inc": inc}, upsert=True)
         if _cache and _cache[0] == day:
             _cache = (day, _cache[1] + cost, _cache[2])
     except Exception as exc:
@@ -120,6 +128,24 @@ async def spend_for(day: str) -> float:
     except Exception as exc:
         logger.warning("ai_budget: could not read spend of %s: %s", day, exc)
         return 0.0
+
+
+async def breakdown_for(day: str) -> dict:
+    """{"by_step": {...}, "by_model": {...}} of one UTC day. Days recorded before the per-step figures
+    existed have no by_step (and by_model with only calls and cost_usd); missing figures read as 0."""
+    try:
+        doc = await _collection().find_one({"_id": day}) or {}
+    except Exception as exc:
+        logger.warning("ai_budget: could not read the breakdown of %s: %s", day, exc)
+        return {"by_step": {}, "by_model": {}}
+    return {"by_step": doc.get("by_step") or {}, "by_model": doc.get("by_model") or {}}
+
+
+def breakdown_line(by_step: dict) -> str:
+    """'review $1.20 (30 calls), verify ...' sorted by cost; empty when nothing was recorded per step."""
+    parts = sorted(((float(v.get("cost_usd") or 0), name, int(v.get("calls") or 0)) for name, v in by_step.items()),
+                   reverse=True)
+    return ", ".join(f"{name} ${cost:.2f} ({calls} calls)" for cost, name, calls in parts)
 
 
 async def allowed() -> bool:

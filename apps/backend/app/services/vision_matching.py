@@ -21,14 +21,17 @@ chats are never uploaded.
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
 import re
 import zipfile
+from contextvars import ContextVar
 from typing import Any, Optional
 
 from app.core.config import settings
+from app.services.ai_cache import AnswerCache
 
 logger = logging.getLogger(__name__)
 
@@ -278,8 +281,51 @@ def _is_reasoning_model(name: str) -> bool:
     return n.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
 
+# Dealers repost the same photos every hour. An answer the model really gave (a variant, or "could not
+# tell") is kept for ai_cache.CACHE_DAYS under: cache version, model, question type, the bytes of every
+# photo of the row in order, the catalog reference photos sent with it (their URLs, so another photo set
+# for a candidate is another key) and the prompt (which carries the candidate variants with their ws_codes
+# and attributes, the listing text and the ws_code of a field question). Bump VISION_CACHE_VERSION when a
+# prompt changes. A catalog photo replaced IN PLACE at the same URL is not noticed until the entry expires.
+VISION_CACHE_VERSION = "i1"
+_vision_cache = AnswerCache("ai_vision_cache", "image analysis")
+# Per-run counters ({"calls", "hits", "sent"}); a run installs a dict, the tasks it starts inherit it.
+cache_stats: ContextVar[Optional[dict]] = ContextVar("vision_cache_stats", default=None)
+
+
+def _count(name: str) -> None:
+    stats = cache_stats.get()
+    if stats is not None:
+        stats[name] = stats.get(name, 0) + 1
+
+
+def _vision_key(kind: str, prompt: str, images: list[str], reference_pairs: list[tuple[str, str]]) -> str:
+    shas = [hashlib.sha256(url.encode("utf-8")).hexdigest() for url in images]  # url = the encoded image bytes
+    refs = [[code, url] for code, url in reference_pairs]
+    material = json.dumps([VISION_CACHE_VERSION, settings.OPENAI_VISION_MODEL, kind, shas, refs, prompt],
+                          ensure_ascii=False)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 async def _vision_call(client, prompt: str, images: list[str],
-                       reference_pairs: list[tuple[str, str]]) -> Optional[dict]:
+                       reference_pairs: list[tuple[str, str]], kind: str = "vision") -> Optional[dict]:
+    """One vision question. Answers come from the cache when the same photos, candidates and text were
+    asked before; call failures, empty/unparsable or cut-off replies and budget skips are never cached."""
+    _count("calls")
+    key = _vision_key(kind, prompt, images, reference_pairs)
+    hit = (await _vision_cache.get_many([key])).get(key)
+    if isinstance(hit, dict) and isinstance(hit.get("answer"), dict):
+        _count("hits")
+        return hit["answer"]
+    answer, cacheable = await _ask_model(client, prompt, images, reference_pairs)
+    if cacheable and answer is not None:
+        await _vision_cache.put_many({key: {"answer": answer}})
+    return answer
+
+
+async def _ask_model(client, prompt: str, images: list[str],
+                     reference_pairs: list[tuple[str, str]]) -> tuple[Optional[dict], bool]:
+    """(answer, the model really answered completely)."""
     parts: list[dict] = [{"type": "text", "text": prompt}]
     parts.append({"type": "text", "text": "Photos of the listing being analysed:"})
     for url in images:
@@ -297,22 +343,24 @@ async def _vision_call(client, prompt: str, images: list[str],
         kwargs["temperature"] = 0.1
     from app.services import ai_budget
     if not await ai_budget.allowed():
-        return None  # same as an unreadable photo: the row stays where it was
+        return None, False  # same as an unreadable photo: the row stays where it was
     try:
         response = await client.chat.completions.create(**kwargs)
     except Exception as e:
         logger.warning(f"vision: OpenAI call failed: {type(e).__name__}: {e}")
         from app.services import ai_credit
         ai_credit.check("openai", e)
-        return None
-    await ai_budget.record(settings.OPENAI_VISION_MODEL, getattr(response, "usage", None))
+        return None, False
+    _count("sent")
+    await ai_budget.record(settings.OPENAI_VISION_MODEL, getattr(response, "usage", None), "image")
 
     choice = response.choices[0]
     content = choice.message.content or ""
     if not content.strip():
         logger.warning(f"vision: empty answer (finish_reason={getattr(choice, 'finish_reason', None)})")
-        return None
-    return _parse_json_response(content)
+        return None, False
+    answer = _parse_json_response(content)
+    return answer, answer is not None and getattr(choice, "finish_reason", None) != "length"
 
 
 _DESCRIBE_PROMPT = """You are looking at dealer photo(s) of ONE luxury watch listing.
@@ -389,7 +437,8 @@ def filter_candidates_by_description(description: dict, candidates: list[dict]) 
 
 async def describe_listing_photo(client, text: str, images: list[str]) -> Optional[dict]:
     """Step 1 of §5: what the photo shows (dial, bracelet, bezel, warranty card)."""
-    result = await _vision_call(client, _DESCRIBE_PROMPT.format(text=(text or "")[:400]), images, [])
+    result = await _vision_call(client, _DESCRIBE_PROMPT.format(text=(text or "")[:400]), images, [],
+                                kind="describe")
     return result if isinstance(result, dict) else None
 
 
@@ -439,7 +488,7 @@ async def disambiguate_variant(
         text=(text or "")[:400],
         candidates=json.dumps(candidate_payload(shortlist, variable), indent=1),
     )
-    result = await _vision_call(client, prompt, images, reference_images(shortlist))
+    result = await _vision_call(client, prompt, images, reference_images(shortlist), kind="variant")
     if not result:
         return None
 
@@ -482,7 +531,7 @@ async def extract_missing_month_year(
 ) -> Optional[dict]:
     """Read the warranty-card date off the photo(s) for an already-matched row."""
     prompt = _FIELD_PROMPT.format(ws_code=ws_code or "?", text=(text or "")[:400])
-    result = await _vision_call(client, prompt, images, [])
+    result = await _vision_call(client, prompt, images, [], kind="field")
     if not result:
         return None
 
