@@ -25,7 +25,7 @@ from app.services.ws_quality.dates import DateRead, expand_year, format_month_ye
 from app.services.ws_quality.discount import find_discount, lone_discount
 from app.services.ws_quality.evidence import names_watch, watch_forms
 from app.services.ws_quality.normalize import clean as _ws_clean
-from app.services.ws_quality.prices import _dollar_currency, message_currency, parse_price
+from app.services.ws_quality.prices import _dollar_currency, mask_references, message_currency, parse_price
 from app.services.ws_quality.wtb import parse_wtb_line
 from rapidfuzz import fuzz, process
 
@@ -2692,7 +2692,7 @@ def _apply_discount(price_val: float, discount_pct: float) -> str:
 _RETAIL_MARKER = r'(?<![a-z])(?:hk\s?retail|hkr|retail|rrp|msrp|lp|list\s?price|shop(?:\s?price)?)(?![a-z])'
 _CUR_OPT = r'(?:[ \t]*(?:hk\$|us\$|\$|€|£|hkd|usdt|usd|eur|gbp|chf|aed|sgd|cny|rmb|jpy)[ \t]*)?'
 _MARKED_RETAIL_RE = re.compile(
-    r'\(?[ \t]*' + _RETAIL_MARKER + r'[ \t]*[:\-]?' + _CUR_OPT + r'(\d[\d,.]*(?:[ \t]?[kKmM](?![a-z]))?)' + _CUR_OPT
+    r'\(?[ \t]*' + _RETAIL_MARKER + r'[ \t]*[:\-~≈]?[ \t]*' + _CUR_OPT + r'(\d[\d,.]*(?:[ \t]?[kKmM](?![a-z]))?)(?!\d)(?![ \t]*%)' + _CUR_OPT
     + r'(?:[ \t]*[-−]?[ \t]*(?<![\d.,])(\d{1,2}(?:[.,]\d)?)[ \t]*%(?![ \t]*new))?'
     + r'(?:[ \t]*=[ \t]*' + _CUR_OPT + r'(\d[\d,.]*(?:[ \t]?[kKmM](?![a-z]))?)' + _CUR_OPT + r')?[ \t]*\)?',
     re.IGNORECASE,
@@ -2754,9 +2754,15 @@ def price_info(text: str, sender_country: Optional[str] = None, line_level: bool
             pct = _pct(m.group(2))
             info.update(price=_apply_discount(_num(base), pct), currency=cur, discount_pct=pct, base_price=base)
             return info
+        # 'HKR 109700 - 06/26 - Big Bang ... - less 37 %': the discount is further along the line
+        lone = lone_discount(remainder) if base else None
+        if lone and 3 <= lone <= 70:
+            info.update(price=_apply_discount(_num(base), lone), currency=cur, discount_pct=lone, base_price=base)
+            return info
         return info
 
-    d = find_discount(t)
+    # The digits of a reference are never the base of a discount: '81015-52-002-52A 320k HKD' is not 81015 -52 %.
+    d = find_discount(mask_references(t, _reference_tokens(t)))
     if d:
         tag = d.currency_tag
         if tag == "$":

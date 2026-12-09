@@ -8,8 +8,10 @@ the counts until an admin decides on the Approval page (tab "Suspicious prices")
 
 Cause of a flag (first match wins):
 
-``wrong_currency``       the amount read in another common currency (HKD, USD, EUR, CHF, AED, SGD,
-                         GBP) lands close to the median. Two flavours: this offer is mislabelled
+``wrong_currency``       the amount read as HKD instead of USD (or the reverse) lands close to the median.
+                         Only that pair: AED, SGD ... "fit" a 2x or 6x gap by chance and no dealer mixes
+                         them up (Dec 2026: 46 held HKD offers carried a nonsense AED/SGD suggestion).
+                         Two flavours: this offer is mislabelled
                          (``suggested_currency``), or the offers it is compared with are
                          (``peers_currency``, HKD/USD only: the minority is right, the majority wrong; the
                          flag carries no suggestion for the offer itself, so nothing is ever
@@ -21,6 +23,15 @@ Cause of a flag (first match wins):
 
 Only currencies at least 1.5x apart count for ``wrong_currency`` (HKD/USD 7.8x, AED/USD 3.7x,
 ...): USD/EUR/GBP/CHF differ by 10-27 %, and a 28 % cheap offer is not a mislabelled currency.
+
+The reference is only as good as the offers it is made of (Dec 2026, 1,370 of the 1,994 held offers had
+another dealer at the same price, and 737 were compared with only two offers). So an offer is NOT held when
+
+* another dealer's active offer of the same watch (same condition, year +-1) is within ``CORROBORATION``
+  of its price: that price is a market level, the median just sits elsewhere. Reposts by the same number and
+  copies of the same line are no evidence. Not applied to an offer whose currency label is suspect;
+* it is compared with only two offers and is within the tolerance of one of them: two offers that disagree
+  by more than the tolerance are no reference, a price between them or next to one of them is fine.
 """
 import logging
 from collections import Counter
@@ -45,6 +56,8 @@ MIN_RATE_RATIO = 1.5
 # A re-read amount must land this close to the median: half of the outlier tolerance.
 CURRENCY_FIT = 0.5
 SAME_PRICE = 0.005
+# Another dealer this close to an offer's price makes that price a market level.
+CORROBORATION = 0.10
 
 SCAN_PROJECTION = {**ms.ORDER_PROJECTION, "source_text": 1, "price_approved": 1, "brand": 1}
 
@@ -73,6 +86,32 @@ def _digit_variants(price: float) -> set:
     return out
 
 
+def _text_key(l: ms.Listing) -> Optional[str]:
+    return ms._text_key(l)
+
+
+def corroborated(target: ms.Listing, peers: List[ms.Listing]) -> bool:
+    """Another dealer's active offer of the same watch is within ``CORROBORATION`` of the target's price.
+
+    Same condition (an offer without one is compared with all), year within one (unknown years match), a
+    different number and a different line: a repost by the same number or a copy of the same line is the same
+    offer, not a second opinion."""
+    cond = (target.condition or "").lower()
+    own_text = _text_key(target)
+    for p in peers:
+        if p.id == target.id or not p.price_usd or (target.dealer and p.dealer == target.dealer):
+            continue
+        if cond and (p.condition or "").lower() != cond:
+            continue
+        if target.year and p.year and abs(p.year - target.year) > 1:
+            continue
+        if own_text is not None and _text_key(p) == own_text:
+            continue
+        if abs(p.price_usd - target.price_usd) / target.price_usd <= CORROBORATION:
+            return True
+    return False
+
+
 def classify(
     target: ms.Listing,
     peers: List[ms.Listing],
@@ -95,6 +134,20 @@ def classify(
     dev = (target.price_usd - med) / med * 100.0
     if abs(dev) <= tol * 100:
         return None
+    if len(basis_listings) == 2:
+        # Two offers that disagree are no reference: only a price beyond the tolerance of BOTH is flagged.
+        lo, hi = sorted(p.price_usd for p in basis_listings)
+        if lo * (1 - tol) <= target.price_usd <= hi * (1 + tol):
+            return None
+    flag = _diagnose(target, peers, rates, siblings, basis, tol, basis_listings, med, dev)
+    if flag["cause"] == "wrong_currency" and flag["suggested_currency"]:
+        return flag                       # the label is what is doubtful: a human looks, whatever the peers say
+    if corroborated(target, peers):
+        return None
+    return flag
+
+
+def _diagnose(target, peers, rates, siblings, basis, tol, basis_listings, med, dev) -> dict:
     cur = (target.currency or "USD").upper()
     flag: Dict[str, Any] = {
         "cause": "real_outlier",
@@ -118,7 +171,7 @@ def classify(
 
     # 1. This offer carries the wrong currency label.
     best = None
-    for c in COMMON_CURRENCIES:
+    for c in PEER_MISLABEL if cur in PEER_MISLABEL else ():
         r = _ratio(rates, cur, c)
         if c == cur or r is None or r < MIN_RATE_RATIO:
             continue
