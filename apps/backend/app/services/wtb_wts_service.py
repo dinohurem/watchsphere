@@ -1239,6 +1239,9 @@ def _is_non_ref_token(token: str, following: str = "") -> bool:
     return False
 
 
+from app.services.ws_quality.dates import _FULL_DATE_RE as _POST_DATE_RE  # noqa: E402
+
+
 def _extract_ref_from_line(line: str) -> Optional[str]:
     """Extract the reference/model number from a watch line.
     Strips emoji, leading list symbols (→ ▶ • - * |) and condition/status words,
@@ -1278,6 +1281,8 @@ def _extract_ref_from_line(line: str) -> Optional[str]:
     ):
         return _ref_after_label()
     if re.match(r'^\d{2}y\b', cleaned, re.IGNORECASE):
+        return _ref_after_label()
+    if _POST_DATE_RE.match(cleaned.lower()):      # "02/ 12 / 2026": the post date of a list, not a reference
         return _ref_after_label()
 
     # Richard Mille references with space: "RM 11-03", "RM 07-01"
@@ -2220,11 +2225,11 @@ def _resolve_family(family: list[dict], tokens: Optional[list[str]], brand_hint:
 
     if len(cands) == 1:
         cand = cands[0]
-        if has_desc and _has_descriptor_conflict(cand, tokens):
-            return []  # line describes a variant the catalog does not have
         ws_lower = _fold(cand.get("ws_code") or "")
         ref_lower = _fold(cand.get("reference") or "")
         ws_has_descriptor = bool(ref_lower) and ws_lower.replace(ref_lower, "", 1).strip() != ""
+        if has_desc and _has_descriptor_conflict(cand, tokens):
+            return []  # line describes a variant the catalog does not have
         if ws_has_descriptor and not has_desc:
             # Only one (descriptor-qualified) variant is known, but the line does
             # not say which variant it is → unsure.
@@ -2284,6 +2289,73 @@ def variant_code_conflict(ref: str, watch: dict) -> bool:
         return False
     return want not in own
 
+_TAG_WORDS = {"tag", "tags", "card", "cards", "sticker", "stickers", "strap", "box"}
+
+
+def _colour_decides(tokens: Optional[list[str]], written_ref: str, watch: dict) -> bool:
+    """The dealer wrote the bare reference of ONE variant ('5726/1A', alias of the Blue) and a colour word
+    ('5726/1A 2016 grey'): then the colour decides among all variants of the reference. Not for "white tag"
+    (a tag, not a dial), not for a nickname or another spelling of the reference."""
+    toks = [str(t) for t in (tokens or [])]
+    kept = [t for i, t in enumerate(toks)
+            if not (i + 1 < len(toks) and _fold(toks[i + 1]).strip(".,;:") in _TAG_WORDS)]
+    norm = lambda x: re.sub(r"[^a-z0-9]", "", (x or "").lower())
+    return norm(written_ref) == norm(watch.get("reference")) and _line_has_descriptor(kept)
+
+
+def _family_key(ref: str) -> str:
+    """The part of a reference every spelling of it shares: '5711/1A' and '5711-1A' -> '5711', '278384VI' ->
+    '278384', 'RM07-01' -> 'rm07-01' ('' when there is nothing to compare)."""
+    r = re.sub(r"\s+", "", _normalize_hyphens(ref or "")).lower()
+    if r.startswith("rm"):
+        # Richard Mille keeps its dash part ('rm07-01'). The catalogue's bare alias of ONE variant ('RM007 RG')
+        # is therefore no answer for a line that names 'RM07-01': it has many variants, and 19 black-ceramic
+        # lines of 9 Dec 2026 were put on the rose-gold one that way. They go to review.
+        return ref_stem(r)
+    m = re.match(r"^[a-z]{0,2}(\d{3,})", r)
+    return m.group(1) if m else ref_stem(r)
+
+
+def _drop_alias_against_reference(hits: list[dict], refs: list[str]) -> list[dict]:
+    """A dial word ('pink', 'choco', 'tiffany') never overrules the reference written on the line. When the
+    line names a reference, only a watch of that reference family may answer to a word alias:
+    '279381g17 Choco Jub' is the Rolex 279381g Choco Jub, not the Patek 5723/1R that also has the alias
+    'choco'; '278384VI pink' is no 116515LN Sundust. A watch whose reference the line does not carry is
+    dropped, also when the catalogue does not know the written reference at all (that line is not in the
+    database, it is not the other watch)."""
+    keys = {_family_key(r) for r in refs if len(re.sub(r"\D", "", r or "")) >= 3}
+    keys.discard("")
+    if not keys:
+        return hits
+    return [h for h in hits if _family_key(h.get("reference") or h.get("ws_code") or "") in keys]
+
+
+def _line_references(content: str, watch_index: dict) -> list[str]:
+    refs = list(find_references(content, watch_index))
+    for line in content.split("\n"):
+        r = _extract_ref_from_line(line)
+        if r:
+            refs.append(r)
+    return refs
+
+
+def _names_no_dial(watch: dict) -> bool:
+    """A catalog entry that names no dial at all ('5980/60G': its WS code is the bare reference, no colour in
+    the dial field): the colour a dealer writes ('5980/60G-001 blue') cannot contradict it."""
+    ws_l, ref_l = _fold(watch.get("ws_code") or ""), _fold(watch.get("reference") or "")
+    return ws_l.replace(ref_l, "", 1).strip() == "" and not (watch.get("dial") or "").strip()
+
+
+def _resolve_family_lenient(family: list[dict], ref_lower: str, tokens: Optional[list[str]],
+                            brand_hint: Optional[str], diag: Optional[dict]) -> list[dict]:
+    """_resolve_family, except for the only entry of a reference that names no dial at all ('5980/60G', no
+    colour anywhere in the catalogue): the colour the dealer writes ('5980/60G-001 blue') cannot contradict
+    it. Not when the written reference carries a variant code of its own (that is the watch's sibling)."""
+    resolved = _resolve_family(family, tokens, brand_hint, diag)
+    suffix = _ref_suffix(ref_lower)
+    if resolved or len(family) != 1 or not (suffix == "" or suffix.isdigit()) or (diag or {}).get("unsure"):
+        return resolved
+    return family if _names_no_dial(family[0]) else resolved
 
 
 def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = None,
@@ -2345,6 +2417,13 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
     # 2. Alias exact (an alias names one watch authoritatively).
     if ref_lower in watch_index["by_alias"]:
         matches = _soft_brand_filter(_unique_watches(watch_index["by_alias"][ref_lower]), brand_hint)
+        if len(matches) == 1 and _colour_decides(tokens, ref_lower, matches[0]):
+            # The written reference is also an alias of ONE variant ('5726/1A' of the Blue one): a colour the
+            # dealer writes behind it ('5726/1A 2016 grey') still decides among all variants of the reference.
+            family = _family_of(matches)
+            decided = _resolve_family(family, tokens, brand_hint, {}) if len(family) > 1 else []
+            if len(decided) == 1:          # only when the colour really singles one variant out
+                matches = decided
         if len(matches) > 1:
             matches = _resolve_family(matches, tokens, brand_hint, diag)
         return _ret(matches, None)
@@ -2354,7 +2433,8 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
         matches = _soft_brand_filter(_unique_watches(watch_index["by_oem_ref"][ref_lower]), brand_hint)
         if len(matches) > 1:
             return _ret(_resolve_family(matches, tokens, brand_hint, diag), None)
-        if matches and _line_has_descriptor(tokens) and _has_descriptor_conflict(matches[0], tokens):
+        if (matches and _line_has_descriptor(tokens) and not _names_no_dial(matches[0])
+                and _has_descriptor_conflict(matches[0], tokens)):
             return _ret([], None)
         return _ret(matches, None)
 
@@ -2388,6 +2468,7 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
         if not hits and alias_pat:
             for m in alias_pat.finditer(reconstructed_lower):
                 hits.extend(watch_index["by_alias"].get(m.group(0), []))
+            hits = _drop_alias_against_reference(hits, [ref])
         hits = _soft_brand_filter(_unique_watches(hits), brand_hint)
         if hits:
             if len(hits) > 1:
@@ -2400,7 +2481,7 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
     nk = re.sub(r"[^a-z0-9]", "", ref_lower)
     by_nk = (watch_index.get("by_normkey") or {}).get(nk) if len(nk) >= 8 else None
     if by_nk:
-        return _ret(_resolve_family(by_nk, tokens, brand_hint, diag), None)
+        return _ret(_resolve_family_lenient(by_nk, ref_lower, tokens, brand_hint, diag), None)
     # 4c-1. "5000-36S40-O52A" is model 5000, variant 36S40, strap O52A: the catalog ws code is "5000 36S40".
     groups = [g for g in re.split(r'[\s\-]+', ref_lower) if g]
     if len(groups) >= 3:
@@ -2413,7 +2494,7 @@ def match_watch_by_ref(ref: str, watch_index: dict, brand_hint: Optional[str] = 
     if stem and stem in by_stem:
         family = [w for w in by_stem[stem] if not variant_code_conflict(ref_lower, w)]
         if family:
-            return _ret(_resolve_family(family, tokens, brand_hint, diag), None)
+            return _ret(_resolve_family_lenient(family, ref_lower, tokens, brand_hint, diag), None)
         return _ret([], None)  # the stem exists but every watch of it carries another variant code
 
     # 5. Fuzzy matching fallback — only within the same digit sequence.
@@ -2517,6 +2598,19 @@ def match_watch(content: str, watch_index: dict, brand_hint: Optional[str] = Non
     # Alias: authoritative.
     matches = _collect(watch_index.get("_alias_pattern"), "by_alias")
     if matches:
+        matches = _drop_alias_against_reference(matches, _line_references(content, watch_index))
+    if matches:
+        alias_hits = {m.group(0) for m in watch_index["_alias_pattern"].finditer(content_lower)}
+        if (len(matches) == 1 and len(alias_hits) == 1
+                and len(watch_index["by_reference"].get((matches[0].get("reference") or "").lower(), [])) > 1
+                and _colour_decides(tokens, next(iter(alias_hits)), matches[0])):
+            # the alias is the bare reference of ONE variant ('5726/1A' of the Blue one): a colour written
+            # on the line ('5726/1A 2016 grey') decides among all variants of that reference - when it
+            # singles one out ('126506 ice blue' does not: the alias's variant stays)
+            decided = _resolve_family(_unique_watches(matches + watch_index["by_reference"].get(
+                (matches[0].get("reference") or "").lower(), [])), tokens, brand_hint, {})
+            if len(decided) == 1:
+                return decided
         return matches if len(matches) == 1 else _by_family(matches)
 
     # OEM reference: conflict guard only.
@@ -3493,7 +3587,7 @@ def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -
     context. Two prices without their own year/reference ('126610LN / hkd 150k / usdt 19.2k': two
     currencies for one watch) stay ONE listing."""
     segs: list[tuple[int, str]] = []
-    foreign = {i for i, l in enumerate(lines) if _is_foreign_listing_line(l, watch_index)}
+    foreign = {i for i, f in enumerate(_foreign_flags(lines, watch_index)) if f}
     for i, line in enumerate(lines):
         if not _line_has_price(line) or i in foreign:
             continue
@@ -3593,12 +3687,19 @@ _AMOUNT_WITH_CURRENCY_RE = re.compile(
     r"(?![ \t]*[:=]?[ \t]*\d[\d.,]*(?:[ \t]?[km])?(?![\d.,a-z]))", re.I)
 
 
+_DIAL_CODE_REF_RE = re.compile(r"(?<![\w.,$/\-])\d{5,6}[A-Za-z]{0,4}-\d{4}(?![\w\-])")
+
+
 def _has_foreign_ref_token(line: str) -> bool:
     """The line carries a reference of its own that the catalogue does not know: a letter+digit token
     ('31693/206G-8738', 'HPI01784') or a bare reference number left once prices and dates are masked out
     ('336259 2024 new 1.32m hkd', '140.032 22y HKD:640000', '6006405, 2014 ...')."""
     line = _WRITTEN_YEAR_RE.sub(" ", line)       # '2025year', '22years', '18y' are years, not references
     if _has_reflike_token(line) or _RM_TOKEN_RE.search(_normalize_hyphens(_clean_text(line))):
+        return True
+    # Rolex style reference + dial code, '128348-0037', '279384-0017': a reference the catalogue does not know
+    # by this spelling (a line the catalogue knows exactly is never asked here)
+    if _DIAL_CODE_REF_RE.search(_normalize_hyphens(_clean_text(line))):
         return True
     # '618000hkd 78800USDT': two prices written one behind the other, no reference among them
     masked = _mask_prices_and_dates(_AMOUNT_WITH_CURRENCY_RE.sub(" ", _normalize_hyphens(_clean_text(line))))
@@ -3618,6 +3719,27 @@ def _is_foreign_listing_line(line: str, watch_index: dict) -> bool:
     return _line_priced(line) or bool(extract_year_from_line(line) or extract_month_year_from_text(line))
 
 
+def _foreign_flags(lines: list[str], watch_index: dict) -> list[bool]:
+    """Per line: is it another, unknown watch's (see _is_foreign_listing_line)? A line without a reference of
+    its own right behind such a line carries that watch's own date, price or condition ('Jacob & Co
+    CA100.40.AB / N8/26, New, HKD 2.48M') and is foreign with it."""
+    def continues(l: str) -> bool:
+        return bool(l.strip() and not detect_brand_header(l) and not find_references(l, watch_index)
+                    and (_line_priced(l) or extract_year_from_line(l) or extract_month_year_from_text(l)))
+
+    flags: list[bool] = []
+    for i, l in enumerate(lines):
+        foreign = _is_foreign_listing_line(l, watch_index)
+        if not foreign and flags and flags[-1] and continues(l):
+            foreign = True
+        # the unknown watch's own line may carry no price or year: they come on the line below it
+        if (not foreign and not detect_brand_header(l) and not find_references(l, watch_index)
+                and _has_foreign_ref_token(l) and i + 1 < len(lines) and continues(lines[i + 1])):
+            foreign = True
+        flags.append(foreign)
+    return flags
+
+
 def without_foreign_lines(text: str, watch_index: dict) -> str:
     """``text`` without the lines of other, unknown watches (see _is_foreign_listing_line). Only when the
     listing holds a catalogue reference line - a text without one is returned unchanged (it is routed to
@@ -3628,7 +3750,8 @@ def without_foreign_lines(text: str, watch_index: dict) -> str:
     real = [l for l in lines if l.strip() and not detect_brand_header(l) and find_references(l, watch_index)]
     if not real:
         return text
-    kept = [l for l in lines if not _is_foreign_listing_line(l, watch_index)]
+    drop = _foreign_flags(lines, watch_index)
+    kept = [l for l, d in zip(lines, drop) if not d]
     return "\n".join(kept) if len(kept) < len(lines) else text
 
 
@@ -3666,23 +3789,38 @@ def own_listing_lines(text: str, watch_index: dict) -> str:
     return "\n".join(lines[start:end + 1])
 
 
-def _watch_price_pairs(lines: list[str], ref_lines: dict) -> Optional[list[str]]:
+def _watch_price_pairs(lines: list[str], ref_lines: dict, watch_index: Optional[dict] = None) -> Optional[list[str]]:
     """Two-line format: the watch (reference, dial, month) on one line and its price on the line BELOW,
     two or more times ('126508 green W11 / Hk$640k / 126508 YML W9 / Hk$495k'; the same reference with
-    two dials). One listing per pair - the price of the line below, never the line above."""
-    pairs: list[list[str]] = []
+    two dials). One listing per pair - the price of the line below, never the line above. The headers above
+    the first pair rule every pair; a section header between two pairs ('USED Rolex', '[PP]') rules the
+    pairs below it."""
+    pairs: list[tuple[int, list[str]]] = []
     used: set[int] = set()
     for i, line in enumerate(lines[:-1]):
         nxt = lines[i + 1]
         if (i in ref_lines and not _line_has_price(line) and (i + 1) not in ref_lines
                 and _line_has_price(nxt) and not _has_reflike_token(nxt)):
-            pairs.append([line, nxt])
+            pairs.append((i, [line, nxt]))
             used.update((i, i + 1))
     if len(pairs) < 2 or any(i not in used for i in ref_lines):
         return None
     first = min(i for i in used)
-    context = [l for i, l in enumerate(lines[:first]) if not _line_has_price(l)]
-    return ["\n".join(context + p) for p in pairs]
+    running = [l for i, l in enumerate(lines[:first]) if not _line_has_price(l)]
+    starts = dict(pairs)
+    out: list[str] = []
+    i = first
+    while i < len(lines):
+        if i in starts:
+            out.append("\n".join(running + starts[i]))
+            i += 2
+            continue
+        l = lines[i]
+        if (watch_index is not None and not _line_has_price(l)
+                and (detect_brand_header(l) is not None or _is_condition_header(l, "WTS", watch_index))):
+            running.append(l)
+        i += 1
+    return out
 
 
 def _refs_then_prices(lines: list[str], ref_lines: dict) -> Optional[tuple[str, list[str]]]:
@@ -3725,9 +3863,13 @@ def _block_list_offers(content: str, watch_index: dict) -> Optional[list[str]]:
     price and remark come only from that line. Only used when a watch has two or more such lines (one line
     per watch is the two-line format of _watch_price_pairs)."""
     raw = content.split("\n")
-    blocks: list[tuple[str, list[str], list[str]]] = []   # (watch line, unpriced lines under it, priced lines)
-    cur = None
+    blocks: list[tuple[str, list[str], list[str], list[str]]] = []   # (watch line, unpriced lines under it,
+    cur = None                                                         #  priced lines, headers in force)
     context: list[str] = []
+
+    def header_like(l: str) -> bool:
+        return detect_brand_header(l) is not None or _is_condition_header(l, "WTS", watch_index)
+
     for line in raw:
         if not line.strip():
             cur = None
@@ -3736,23 +3878,27 @@ def _block_list_offers(content: str, watch_index: dict) -> Optional[list[str]]:
         if is_ref:
             if _line_has_price(line):
                 return None                    # a priced reference line: an ordinary list, not block lists
-            cur = (line, [], [])
+            cur = (line, [], [], list(context))
             blocks.append(cur)
         elif cur is None:
-            if not blocks and not _line_has_price(line):
-                context.append(line)           # header above the first watch
+            # header above the first watch, or a new section header between two watches ('USED Rolex')
+            if not _line_has_price(line) and (not blocks or header_like(line)):
+                context.append(line)
         elif _line_has_price(line):
             cur[2].append(line)
         elif not cur[2]:
             cur[1].append(line)                # remark line between watch and its first price line
+        elif header_like(line):
+            context.append(line)               # a section header ends the watch above and rules the ones below
+            cur = None
         else:
             cur[2][-1] += "\n" + line          # unpriced line under a price line: part of that piece
     if len(blocks) < 2 or not all(b[2] for b in blocks) or max(len(b[2]) for b in blocks) < 2:
         return None
     out = []
-    for watch, pre, items in blocks:
+    for watch, pre, items, heads in blocks:
         for item in items:
-            out.append("\n".join(context + [watch] + pre + [item]))
+            out.append("\n".join(heads + [watch] + pre + [item]))
     return out
 
 
@@ -3792,6 +3938,24 @@ def drop_date_header_lines(text: str) -> str:
     return "\n".join(kept) if kept and len(kept) < len(lines) else text
 
 
+_NOT_A_NAME_WORD = {
+    "hkd", "usdt", "usd", "eur", "aed", "chf", "sgd", "gbp", "new", "used", "like", "full", "set", "box", "card",
+    "year", "only", "watch", "naked", "nos", "papers", "paper", "brand", "unworn", "mint", "sealed", "stock",
+}
+
+
+def _is_unreferenced_full_listing(line: str, watch_index: dict) -> bool:
+    """A line that is a whole listing of its own - a price, a year or month, and a description of at least two
+    words - without any reference the catalogue knows. Two words, so '2022 hkd 320k' (one more price of the
+    watch above) and 'Used 2021 hkd 90k' are not."""
+    if detect_brand_header(line) or find_references(line, watch_index) or not _line_has_price(line):
+        return False
+    if not (extract_year_from_line(line) or extract_month_year_from_text(line)):
+        return False
+    words = [w for w in re.findall(r"[A-Za-z]{3,}", _clean_text(line)) if w.lower() not in _NOT_A_NAME_WORD]
+    return len(words) >= 2
+
+
 def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]:
     """Decide how a message splits into listings (§3).
 
@@ -3823,13 +3987,17 @@ def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]
     in_order = _refs_then_prices(lines, ref_lines)
     if in_order:
         return in_order
-    pairs = _watch_price_pairs(lines, ref_lines)
+    pairs = _watch_price_pairs(lines, ref_lines, watch_index)
     if pairs:
         return "blocks", pairs
     if len(distinct) == 1:
         segs = _same_watch_segments(lines, ref_lines, watch_index)
         if segs:
             return "blocks", segs
+    if not distinct and sum(1 for l in lines if _is_foreign_listing_line(l, watch_index)) >= 3:
+        # a stock list of watches the catalogue knows none of ('Q9068671 fullset2023y HKD 41,700' x 50): one
+        # row per line (not in database), never ONE row with the first line's price for the whole list
+        return "list", [content]
     if len(distinct) <= 1:
         return "single", [own_listing_lines(content, watch_index)]
     if all(_line_has_price(lines[i]) for i in ref_lines):
@@ -3842,6 +4010,11 @@ def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]
     for i, line in enumerate(lines):
         is_ref = i in ref_lines
         is_price = _line_has_price(line)
+        if not is_ref and not (cur_ref and not cur_price) and _is_unreferenced_full_listing(line, watch_index):
+            # a complete listing of a watch the catalogue has no reference for ('F.P.Journe Octa Titanium
+            # 12/2021 like new 1.1m hkd'): never the header of the next watch
+            blocks.append([line])
+            continue
         if is_ref:
             if cur_ref:
                 blocks.append(cur)
@@ -4202,6 +4375,11 @@ def _discard_row(ctx: dict, text: str, reason: str) -> dict:
     return _finish_row(row, ctx, text, reason=reason, discard_reason=reason)
 
 
+_WTB_PART_REQUEST_RE = re.compile(
+    r"(?<![a-z])watch\s+straps?(?![a-z])|(?<![a-z])straps?\s+(?:for|only)(?![a-z])"
+    r"|(?<![a-z])(?:\d+\s*)?(?:extra\s+)?links?\s+for(?![a-z])"
+    r"|(?<![a-z])(?:buckle|deployant|deployment\s+clasp|folding\s+clasp)(?![a-z])"
+    r"|(?<![a-z])(?:bracelet|band)\s+for(?![a-z])", re.I)
 _OFFER_REQUEST_RE = re.compile(r"\b(?:offer|send)\s+(?:me|us)\b|\bwatches\s+(?:under|below|up\s+to)\s+\d", re.I)
 
 
@@ -4216,6 +4394,10 @@ def _route_listing(
     mode = ctx["mode"]
     watch_index = ctx["watch_index"]
     review: list[str] = [force_review] if force_review else []
+    if mode == "WTB" and _WTB_PART_REQUEST_RE.search(scope):
+        # "WTB 2 links for 5130/1R", "WTB Watch Strap ... for Patek 5205R": a buyer of a part, not of the watch
+        buckets["discarded"].append(_discard_row(ctx, scope, "Request for a part (strap, links, buckle)"))
+        return
     if not ctx["phone"]:
         review.append("No phone number (contact name used)")
 
@@ -4950,7 +5132,9 @@ async def _image_analysis_pass(
 
 MIN_PEER_DEALERS = 3
 _BARE_DOLLAR = re.compile(r'(?<![A-Za-z])\$')
-_EXPLICIT_DOLLAR = re.compile(r'\b(?:US|HK|U|S|SG|AU|CA|NZ)\s?\$|\bUSDT?\b|\bHKD\b|\$\s?(?:US|HK)\b', re.I)
+# The currency word may sit right behind the digits ("$728,000.00USDT", "$325kusdt"): no \b there.
+_EXPLICIT_DOLLAR = re.compile(
+    r'\b(?:US|HK|U|S|SG|AU|CA|NZ)\s?\$|(?<![A-Za-z])USDT?(?![A-Za-z])|(?<![A-Za-z])HKD(?![A-Za-z])|\$\s?(?:US|HK)\b', re.I)
 
 
 def bare_dollar(text: str) -> bool:

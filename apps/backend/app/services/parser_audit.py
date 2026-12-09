@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from app.services.ws_quality.dates import expand_year
+from app.services.ws_quality.discount import find_discount
 from app.services import offer_dedupe
 from app.services import offer_lifecycle as lifecycle
 
@@ -323,6 +324,9 @@ def check_price(order: dict, text: str, lines: list[str]) -> list[dict]:
             for p in pcts:
                 if 0 < p <= 60 and _close(v * (1 - p / 100.0), price):
                     return []
+    d = find_discount(text)   # the parser's own list price minus discount ('$79000-19' = 63,990)
+    if d and d.price and _close(d.price, price):
+        return []
     if not has_price_like(text):
         # the price was on another line of the message and source_text does not hold it: nothing to compare
         return [_finding("SOURCE_WITHOUT_PRICE", order,
