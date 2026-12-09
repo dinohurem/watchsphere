@@ -9,7 +9,9 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Optional
 from app.models.watch import Watch
+from app.services.ai_cache import AnswerCache
 from app.services.vision_matching import (
+    cache_stats as vision_cache_stats,
     disambiguate_variant,
     extract_attachment_names,
     extract_missing_month_year,
@@ -1610,7 +1612,8 @@ async def _request_json_array(client, prompt: str, label: str) -> tuple[list[dic
                 await asyncio.sleep(AI_RETRY_DELAY)
             continue
 
-        await ai_budget.record(settings.OPENAI_TEXT_MODEL, getattr(response, "usage", None))
+        await ai_budget.record(settings.OPENAI_TEXT_MODEL, getattr(response, "usage", None),
+                               "match" if "matching" in label.lower() else "verify")
         choice = response.choices[0]
         truncated = choice.finish_reason == "length"
         items = _parse_json_array(choice.message.content or "")
@@ -1671,6 +1674,30 @@ def _line_names_watch(text: str, watch: dict) -> bool:
     forms, short = watch_forms(watch.get("ws_code") or "", watch.get("reference") or "",
                                watch.get("oem_references") or [], watch.get("aliases") or [])
     return names_watch(text or "", forms, short)
+
+
+# Dealers repost the same lists every hour, so the same unmatched line comes back with the same
+# candidates. The model's raw answer for a line depends only on the line text (first 400 characters,
+# what the prompt shows), the candidates as the prompt renders them, and the model. Bump
+# MATCH_CACHE_VERSION when the AI matching prompt changes.
+MATCH_CACHE_VERSION = "m1"
+_match_cache = AnswerCache("ai_match_cache", "AI matching")
+
+
+def _match_key(item: dict, cand_lines: list[str]) -> str:
+    import hashlib
+    from app.core.config import settings
+
+    text = re.sub(r"\s+", " ", (item.get("content") or "")[:400]).strip().lower()
+    cands = "\n".join(sorted(line.strip().lower() for line in cand_lines))
+    return hashlib.sha1("|".join([MATCH_CACHE_VERSION, text, cands, settings.OPENAI_TEXT_MODEL])
+                        .encode("utf-8")).hexdigest()
+
+
+def _cacheable_match_answer(answer: dict) -> bool:
+    conf = answer.get("confidence")
+    return (isinstance(conf, (int, float)) and not isinstance(conf, bool)
+            and isinstance(answer.get("ws_code"), (str, type(None))))
 
 
 async def batch_ai_match(
@@ -1786,7 +1813,33 @@ JSON array:"""
 
         return await _request_json_array(client, prompt, "AI matching")
 
-    ai_results = await _run_ai_batches(unmatched_lines, process_batch, "AI matching", timeout)
+    # Lines answered before come from the cache; only the misses are sent to the model.
+    keys = {item["index"]: _match_key(item, [c for c in (_cand_line(ws) for ws in item["candidates"]) if c])
+            for item in unmatched_lines}
+    cached = await _match_cache.get_many(list(keys.values()))
+    hits = {idx: {**cached[k], "index": idx} for idx, k in keys.items() if k in cached}
+    todo = [item for item in unmatched_lines if item["index"] not in hits]
+
+    # An answer is cached only when it came in a complete reply: a reply cut off by the token limit,
+    # a batch skipped for the daily budget and a failed call give no entry.
+    answered_clean: set = set()
+
+    async def process_batch_tracked(batch_lines: list[dict]) -> tuple[list[dict], bool]:
+        results, truncated = await process_batch(batch_lines)
+        if not truncated:
+            answered_clean.update(r.get("index") for r in results)
+        return results, truncated
+
+    fresh = await _run_ai_batches(todo, process_batch_tracked, "AI matching", timeout) if todo else []
+    sent_indices = {item["index"] for item in todo}
+    to_store: dict[str, dict] = {}
+    for item in fresh:
+        idx = item.get("index")
+        if idx in sent_indices and idx in answered_clean and _cacheable_match_answer(item):
+            to_store[keys[idx]] = {k: v for k, v in item.items() if k != "index"}
+    await _match_cache.put_many(to_store)
+    logger.info(f"AI matching: {len(unmatched_lines)} lines, {len(hits)} from cache, {len(todo)} sent")
+    ai_results = list(hits.values()) + fresh
 
     all_results = []
     for item in ai_results:
@@ -4532,6 +4585,8 @@ async def _image_analysis_pass(
     logger.info(f"image analysis: {len(variant_targets)} variant rows, "
                 f"{len(field_targets)} field rows")
 
+    stats = {"calls": 0, "hits": 0, "sent": 0}
+    vision_cache_stats.set(stats)
     variant_results = await gather_limited([
         (lambda text=(r.get("Original Text") or r.get("_original_content") or ""),
                 imgs=images, cands=candidates:
@@ -4591,6 +4646,8 @@ async def _image_analysis_pass(
         matched_rows[idx]["_date_from_photo"] = True
         enriched += 1
 
+    logger.info(f"image analysis: {stats['calls']} questions, {stats['hits']} from cache, "
+                f"{stats['sent']} sent to the model")
     logger.info(f"image analysis: {len(matched_via_image_rows)} variants resolved, "
                 f"{enriched} dates recovered, {analyzed} rows analyzed")
     return matched_via_image_rows, analyzed, enriched

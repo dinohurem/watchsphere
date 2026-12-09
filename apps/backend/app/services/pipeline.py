@@ -2070,6 +2070,9 @@ async def send_daily_report() -> dict:
         f"AI spend: ${await ai_budget.spend_for((now - timedelta(days=1)).strftime('%Y-%m-%d')):.2f} yesterday, "
         f"${await ai_budget.spend_for(now.strftime('%Y-%m-%d')):.2f} today (UTC)",
     ]
+    by_step = ai_budget.breakdown_line((await ai_budget.breakdown_for(now.strftime("%Y-%m-%d")))["by_step"])
+    if by_step:
+        lines.append(f"AI spend today by step: {by_step}")
     text = "WatchSphere daily pipeline report\n\n" + "\n".join(lines) + f"\n\nApproval page: {link}\n"
     html_body = (
         "<h2 style=\"margin:0 0 16px\">Daily pipeline report</h2><ul>"

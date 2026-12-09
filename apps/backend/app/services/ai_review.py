@@ -235,7 +235,7 @@ async def _request_anthropic(client, items: list[dict]) -> Optional[dict]:
         return None
 
     usage = getattr(response, "usage", None)
-    await ai_budget.record(settings.ANTHROPIC_REVIEW_MODEL, usage)
+    await ai_budget.record(settings.ANTHROPIC_REVIEW_MODEL, usage, "review")
     _add_usage("anthropic", settings.ANTHROPIC_REVIEW_MODEL,
                getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0))
     if response.stop_reason in ("refusal", "max_tokens"):
@@ -283,7 +283,7 @@ async def _request_openai(client, items: list[dict]) -> Optional[dict]:
                 continue
             return None
         usage = getattr(response, "usage", None)
-        await ai_budget.record(model, usage)
+        await ai_budget.record(model, usage, "review")
         _add_usage("openai", model, getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0))
         choice = response.choices[0]
         if choice.finish_reason in ("length", "content_filter"):
