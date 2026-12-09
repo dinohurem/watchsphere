@@ -1315,6 +1315,45 @@ async def _drain_received() -> None:
     elif await _waiting_count(seen):
         # Uploads that arrived while the last workers finished: go again.
         kick_later()
+    else:
+        _schedule_idle_release()
+
+
+IDLE_RELEASE_SECONDS = 300
+_idle_task: Optional[asyncio.Task] = None
+
+
+def release_idle_memory() -> None:
+    """Stop the matching processes and hand freed memory back to the system. They hold the catalog
+    index and whatever the last large exports left behind; the next upload starts them again
+    (about a second per process)."""
+    import ctypes
+    import gc
+
+    from app.services import wtb_wts_service as gen
+
+    gen._reset_parse_pool()
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)  # glibc keeps freed memory otherwise; no-op elsewhere
+    except Exception:
+        pass
+    logger.info("pipeline: idle for %d min, matching processes stopped and memory released",
+                IDLE_RELEASE_SECONDS // 60)
+
+
+def _schedule_idle_release() -> None:
+    """After a drain that left nothing waiting: release memory if no new drain starts meanwhile."""
+    global _idle_task
+
+    async def later() -> None:
+        await asyncio.sleep(IDLE_RELEASE_SECONDS)
+        if _drain_task is None or _drain_task.done():
+            release_idle_memory()
+
+    if _idle_task is not None and not _idle_task.done():
+        _idle_task.cancel()
+    _idle_task = asyncio.create_task(later())
 
 
 async def _waiting_count(seen: set[str]) -> int:

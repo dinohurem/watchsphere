@@ -526,3 +526,26 @@ async def test_running_upload_keeps_its_heartbeat_fresh(upload_db, monkeypatch):
     up = await _upload("busy", 1)
     await pipeline._process_one(str(up.id))
     assert beats[0] is not None and beats[-1] > beats[0]
+
+
+@pytest.mark.asyncio
+async def test_idle_worker_releases_matching_processes(monkeypatch):
+    """Nothing waiting for a while: the matching processes are stopped, unless a new drain started."""
+    from app.services import pipeline as pl
+    from app.services import wtb_wts_service as svc
+
+    resets = []
+    monkeypatch.setattr(svc, "_reset_parse_pool", lambda: resets.append(1))
+    monkeypatch.setattr(pl, "IDLE_RELEASE_SECONDS", 0.01)
+    monkeypatch.setattr(pl, "_drain_task", None)
+    pl._schedule_idle_release()
+    await asyncio.sleep(0.05)
+    assert resets == [1]
+
+    # a drain running when the timer fires: nothing is released
+    running = asyncio.create_task(asyncio.sleep(1))
+    monkeypatch.setattr(pl, "_drain_task", running)
+    pl._schedule_idle_release()
+    await asyncio.sleep(0.05)
+    running.cancel()
+    assert resets == [1]
