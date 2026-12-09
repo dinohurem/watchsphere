@@ -26,7 +26,11 @@ _NUM = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+(?![\d,])|\d+(?:[.,]\d+
 _PRICE = (rf"(?:(?P<pre>{_CUR})[ \t]*:?[ \t]*|(?<![A-Za-z0-9.,/\-]))(?P<num>{_NUM})(?![\d])[ \t]?(?P<suf>[km](?![a-z]))?"
           rf"(?:[ \t]*(?P<post>{_CUR})(?![a-z]))?(?![A-Za-z])")
 # between price and discount: spaces, "//", "|", ",", "(", "=" never; at most one short word ("GRN", "net")
-_GAP = r"(?:[ \t]*(?://+|\||,|\())*[ \t]*(?:(?<=[\s/|,(])(?P<word>[a-z]{1,4})[ \t]*(?:(?://+|\||,|\()[ \t]*)*)?"
+# a month / date code the dealer puts between price and discount: "N10", "N8/26", "2026/N12", "Nov-2026", "11/26"
+_DATE_TOK = (r"(?:[nw][ \t]?\d{1,2}(?:[/.-]\d{2,4})?|\d{1,2}[/.]\d{2,4}|(?:19|20)\d{2}[/.-][nw]?\d{1,2}"
+             r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[ \t.-]?(?:19|20)?\d{2})")
+_GAP = (r"(?:[ \t]*(?://+|\||,|\())*[ \t]*(?:" + _DATE_TOK + r"[ \t]*(?:(?://+|\||,)[ \t]*)*)?"
+        r"(?:(?<=[\s/|,(])(?P<word>retail|list|rrp|msrp|[a-z]{1,4})[ \t]*(?:(?://+|\||,|\()[ \t]*)*)?")
 _DISC = (r"(?P<minus>-|−|less[ \t]+|minus[ \t]+|off[ \t]+)?[ \t]*\(?[ \t]*(?P<minus2>-)?[ \t]*(?P<pct>\d{1,3}(?:[.,]\d{1,2})?)"
          r"(?![\d/]|[.,]\d|[ \t]?[km](?![a-z])|[ \t]*(?:pcs|pieces?|days?|mm|x|links?)\b)[ \t]*(?P<pc>%)?(?P<new>[ \t]*new)?[ \t]*\)?"
          rf"(?:[ \t]*=[ \t]*(?:{_CUR})?[ \t]*(?P<res>{_NUM})[ \t]?(?P<ressuf>[km](?![a-z]))?)?")
