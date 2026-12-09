@@ -45,6 +45,8 @@ def test_reference_alone_is_no_discount(line):
     ("hkd93k-31%", 93000, 31.0),
     ("33200 -14", 33200, 14.0),
     ("W2SA0033 - $85,500 -15 11/2026", 85500, 15.0),
+    ("Pam01466 N7💰130200-33%", 130200, 33.0),      # an emoji after the month code must not glue them into a "reference"
+    ("N7💰130200-33%", 130200, 33.0),
 ])
 def test_plain_discounts_still_read(line, base, pct):
     d = find_discount(line)

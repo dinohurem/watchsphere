@@ -96,10 +96,11 @@ def _inside_reference(s: str, m: "re.Match") -> bool:
         return False
     start = m.start("num")
     lo = start
-    while lo > 0 and not s[lo - 1].isspace():
+    refchar = re.compile(r"[A-Za-z0-9\-./]")
+    while lo > 0 and refchar.match(s[lo - 1]):
         lo -= 1
     hi = m.end("num")
-    while hi < len(s) and not s[hi].isspace():
+    while hi < len(s) and refchar.match(s[hi]):
         hi += 1
     token = s[lo:hi]
     token = _CUR_WORDS.sub("", token).strip("~*()[]|,.:;")
