@@ -66,6 +66,22 @@ CATALOG = "\n".join([
     _w("5200 1210", "5200 1210", "Blancpain"),
     _w("AC02 12B40", "AC02 12B40", "Blancpain"),
     _w("AC02 1110", "AC02 1110", "Blancpain"),
+    _w("15510OR Blue Full Gold", "15510OR", "Audemars Piguet", dial="Blue"),
+    _w("15510OR Black Full Gold", "15510OR", "Audemars Piguet", dial="Black"),
+    _w("15510OR Blue Leather", "15510OR", "Audemars Piguet", dial="Blue"),
+    _w("26331OR Brown Full Gold", "26331OR", "Audemars Piguet", dial="Brown"),
+    _w("26331OR Blue", "26331OR", "Audemars Piguet", dial="Blue"),
+    _w("15500OR Black Full Gold", "15500OR", "Audemars Piguet", dial="Black"),
+    _w("15500OR Black Leather", "15500OR", "Audemars Piguet", dial="Black"),
+    _w("15551OR Blue", "15551OR", "Audemars Piguet", dial="Blue"),
+    _w("15551OR Black", "15551OR", "Audemars Piguet", dial="Black"),
+    _w("128348A Green Ombre", "128348RBR", aliases=["128348a Ombre Green"], dial="Green Ombre"),
+    _w("128348A Champ", "128348RBR", dial="Champagne"),
+    _w("128348RBR", "128348RBR"),
+    _w("128345A Blue Green", "128345RBR", dial="Blue-green"),
+    _w("128345A Grey", "128345RBR", dial="Grey"),
+    _w("5396G Blue", "5396G", "Patek Philippe", dial="Blue"),
+    _w("5396G White", "5396G", "Patek Philippe", dial="White", aliases=["5396G Wht"]),
     _w("511.NX.7071.RX", "511.NX.7071.RX", "Hublot"),
     _w("116598TBR Tiger Diamond Bracelet", "116598TBR", oem=["m116598TBR-0001", "116598TBR-0001"], dial="Tiger"),
     _w("116598TBR Tiger", "116598TBR", oem=["m116598TBR-0002", "116598TBR-0002"], dial="Tiger"),
@@ -178,6 +194,22 @@ def test_reference_written_with_other_punctuation_is_the_same_reference():
 def test_full_gold_is_the_case_not_a_dial_colour():
     """"116598TBR-0001 full gold tiger": the catalogue number names the diamond-bracelet variant; "full gold" is no dial."""
     assert outcome("▪116598TBR-0001 full gold tiger🐅 2022y 1.86m HKD") == [("matched", "116598TBR Tiger Diamond Bracelet")]
+
+
+@pytest.mark.parametrize("line,ws", [
+    ("15510OR 2018y full gold blue HKD651K", "15510OR Blue Full Gold"),
+    ("26331OR Full Gold Brown 19y hkd611k", "26331OR Brown Full Gold"),
+    ("26331or brown fullgold 2019 hkd607k", "26331OR Brown Full Gold"),
+    ("15500OR Full Gold Black 2021 HKD605K", "15500OR Black Full Gold"),
+    ("15551or Full Gold Blue n9/2026y 710k hkd", "15551OR Blue"),
+    ("🍁New 15510OR 2025  Full gold blue full set HKD816K", "15510OR Blue Full Gold"),
+    # wrong variants seen in held offers on production
+    ("128348A ombre green 2025 used 498k", "128348A Green Ombre"),
+    ("128345A blue 2025 new HKD 506k", "128345A Blue Green"),
+    ("5396g white 2021 hkd370k", "5396G White"),
+])
+def test_variant_named_in_the_line_is_the_variant_picked(line, ws):
+    assert outcome(line) == [("matched", ws)]
 
 
 def test_richard_mille_material_glued_to_the_reference():

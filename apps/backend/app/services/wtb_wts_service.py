@@ -1332,7 +1332,7 @@ def _resolve_descriptor(token: str) -> list[str]:
 # Case metals are not dial colours: "White gold", "Rose gold", "Everose" must not
 # count as a white / rose dial.
 _METAL_PHRASE_RE = re.compile(
-    r'(?<![a-z])(?:(?:white|rose|yellow|pink|red|everose|sedna|king|honey|moonshine|beige|full|solid|all)\s*-?\s*gold'
+    r'(?<![a-z])(?:(?:white|rose|yellow|pink|red|everose|sedna|king|honey|moonshine|beige)\s*-?\s*gold'
     r'|everose|rolesor|sedna|wg|rg|yg)(?![a-z])',
     re.IGNORECASE,
 )
@@ -2146,9 +2146,14 @@ def _has_descriptor_conflict(candidate: dict, line_tokens: Optional[list[str]]) 
             expanded.append(canonical.lower())
     haystack = haystack + " " + " ".join(expanded)
 
-    for raw in _strip_metal_tokens(line_tokens):
+    stripped_toks = _strip_metal_tokens(line_tokens)
+    for ti, raw in enumerate(stripped_toks):
         t = _fold(raw).strip().strip('.,;:!()[]')
         if not t:
+            continue
+        if t == 'fullgold' or (t == 'gold' and ti > 0 and _fold(stripped_toks[ti - 1]) in ('full', 'solid', 'all')):
+            # "full gold" is the case. A variant that does not name it (116598TBR Diamond Bracelet) still fits;
+            # one that does ("15510OR Blue Full Gold") is matched on its words as before.
             continue
         # Skip month codes, prices, years, common non-descriptor words
         if re.match(r'^[nN]\d', t) or re.match(r'^[\d,.]+[kKmM]?$', t):
