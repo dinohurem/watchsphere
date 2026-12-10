@@ -2262,6 +2262,9 @@ _RM_MATERIAL_REF_RE = re.compile(r"^(rm\d{2,3}(?:-\d{2})?)(ti|ntpt|tpt|rg|wg|pg|
 
 
 _CODE_LIKE_RE = re.compile(r"[a-z]{1,2}\d{3,4}|\d{4}")
+# A reference whose tail is itself hyphenated ("81005-32-3080-1CX", Girard-Perregaux): every group after the stem is part
+# of the variant, so another tail in the catalogue ("-11-3407-1CM") is a sibling.
+_HYPHEN_TAIL_RE = re.compile(r"^\d{4,6}(?:-[a-z0-9]+){2,}$")
 
 
 def _ref_suffix(ref: str) -> str:
@@ -2278,7 +2281,9 @@ def variant_code_conflict(ref: str, watch: dict) -> bool:
     Matching it by its stem put 1100S/000G-B734 on 1100S/000G-H175 (Dec 2026). A suffix that is only a catalogue
     number of the maker (Rolex "-0036", Patek "-001": not part of the catalog reference) is no variant code."""
     want = _ref_suffix(ref)
-    if not want or not _CODE_LIKE_RE.fullmatch(want):
+    if not want:
+        return False
+    if not _CODE_LIKE_RE.fullmatch(want) and not _HYPHEN_TAIL_RE.match(_normalize_hyphens(ref or "").lower().strip()):
         return False
     own = []
     for key in (watch.get("reference"), (watch.get("ws_code") or "").split(" ")[0]):
@@ -3678,7 +3683,7 @@ def _has_reflike_token(line: str) -> bool:
 _BARE_REF_NUMBER_RE = re.compile(r"(?<![\w.,$/\-])(?:\d{5,8}[A-Za-z]{0,3}|\d{2,3}\.\d{3}|(?!(?:19[5-9]|20[0-4])\d)\d{3,4}(?!\w))(?![\w.,/\-]*\d)(?![kKmM]\b)")
 
 
-_WRITTEN_YEAR_RE = re.compile(r"(?<![\w.])(?:(?:19|20)\d\d|\d{2})\s?(?:y|yr|yrs|year|years)(?![a-z])", re.I)
+_WRITTEN_YEAR_RE = re.compile(r"(?<![\w.])(?:(?:19|20)\d\d|\d{2}|\d{3}(?=\s?years?(?![a-z])))\s?(?:y|yr|yrs|year|years)(?![a-z])", re.I)
 
 
 _AMOUNT_WITH_CURRENCY_RE = re.compile(
