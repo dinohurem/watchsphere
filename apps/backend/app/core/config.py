@@ -180,6 +180,9 @@ class Settings(BaseSettings):
     # and image analysis behave as when the AI is unavailable. The pipeline itself never pauses
     # for it (app/services/ai_budget.py). Overshoot is a few in-flight batches.
     AI_DAILY_BUDGET_USD: float = 15.0
+    # Share of that budget the AI review (the expensive step) may use, released evenly over the UTC
+    # day, so verification, matching and image analysis keep AI the whole day (ai_budget.allowed).
+    AI_REVIEW_BUDGET_SHARE: float = 0.6
     # USD per million tokens, {model: {"in": .., "out": ..}}, used only to turn the usage the APIs
     # report into dollars for the budget. THESE DEFAULTS ARE ASSUMPTIONS: check them against the
     # OpenAI price list and override via the AI_PRICES_PER_MTOK env var (JSON). A model that is not

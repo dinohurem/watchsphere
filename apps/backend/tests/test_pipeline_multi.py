@@ -801,7 +801,7 @@ async def test_ai_spend_of_several_processes_adds_up_in_the_database(mdb, monkey
     assert await ai_budget.spend_today(fresh=True) == pytest.approx(1.0)  # nothing was lost: one $inc document
     ai_budget._cache = cache_p1                # back in process 1: its number is < 30 s old and says 0.5
     assert await ai_budget.allowed() is True   # the bounded overshoot: the other process's spend of <= 30 s
-    ai_budget._cache = (cache_p1[0], cache_p1[1], time.monotonic() - ai_budget.CACHE_SECONDS - 1)
+    ai_budget._cache = (*cache_p1[:3], time.monotonic() - ai_budget.CACHE_SECONDS - 1)
     assert await ai_budget.allowed() is False  # after the cache time it sees the true total
     ai_budget.reset()
 

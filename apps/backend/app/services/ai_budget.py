@@ -23,9 +23,9 @@ BUDGET_REASON = "Not reviewed by the AI: daily AI budget reached"
 # The four AI steps; every call site reports under one of them (anything else is stored as "other").
 STEPS = ("review", "verify", "match", "image")
 
-# (day, spend, read at monotonic time) — record() also adds to it, so within one process the
-# check is exact and only other processes' spend is up to CACHE_SECONDS old.
-_cache: Optional[tuple[str, float, float]] = None
+# (day, total spend, review spend, read at monotonic time) — record() also adds to it, so within one
+# process the check is exact and only other processes' spend is up to CACHE_SECONDS old.
+_cache: Optional[tuple[str, float, float, float]] = None
 _alerted_day: Optional[str] = None
 
 
@@ -105,20 +105,38 @@ async def record(model: str, usage: Any, step: str = "other") -> None:
                 inc[f"{group}.{name}.{field}"] = value
         await _collection().update_one({"_id": day}, {"$inc": inc}, upsert=True)
         if _cache and _cache[0] == day:
-            _cache = (day, _cache[1] + cost, _cache[2])
+            _cache = (day, _cache[1] + cost, _cache[2] + (cost if step_key == "review" else 0.0), _cache[3])
     except Exception as exc:
         logger.warning("ai_budget: could not record usage: %s", exc)
 
 
-async def spend_today(fresh: bool = False) -> float:
+async def _spends(fresh: bool = False) -> tuple[float, float]:
+    """(total, review) spend of today."""
     global _cache
     day = _today()
-    if not fresh and _cache and _cache[0] == day and time.monotonic() - _cache[2] < CACHE_SECONDS:
-        return _cache[1]
-    doc = await _collection().find_one({"_id": day}, {"cost_usd": 1})
-    spend = float((doc or {}).get("cost_usd") or 0.0)
-    _cache = (day, spend, time.monotonic())
-    return spend
+    if not fresh and _cache and _cache[0] == day and time.monotonic() - _cache[3] < CACHE_SECONDS:
+        return _cache[1], _cache[2]
+    doc = await _collection().find_one({"_id": day}, {"cost_usd": 1, "by_step.review.cost_usd": 1})
+    doc = doc or {}
+    spend = float(doc.get("cost_usd") or 0.0)
+    review = float(((doc.get("by_step") or {}).get("review") or {}).get("cost_usd") or 0.0)
+    _cache = (day, spend, review, time.monotonic())
+    return spend, review
+
+
+async def spend_today(fresh: bool = False) -> float:
+    return (await _spends(fresh))[0]
+
+
+def review_allowance(budget: float, now: Optional[datetime] = None) -> float:
+    """What the review step may have spent by now: AI_REVIEW_BUDGET_SHARE of the budget, released
+    evenly over the UTC day (plus one hour up front). The review is by far the most expensive step
+    (gpt-6-sol) and always has rows waiting, so without this it used the whole budget by early
+    morning and verification, matching and image analysis of every later import ran without AI."""
+    share = min(max(float(settings.AI_REVIEW_BUDGET_SHARE), 0.0), 1.0)
+    now = now or datetime.utcnow()
+    hours = now.hour + now.minute / 60 + now.second / 3600
+    return budget * share * min(1.0, (hours + 1) / 24)
 
 
 async def spend_for(day: str) -> float:
@@ -148,19 +166,21 @@ def breakdown_line(by_step: dict) -> str:
     return ", ".join(f"{name} ${cost:.2f} ({calls} calls)" for cost, name, calls in parts)
 
 
-async def allowed() -> bool:
-    """False once today's recorded spend has reached the budget. Fails open: a Mongo error must not
-    switch the AI off (the pipeline would be down anyway)."""
+async def allowed(step: Optional[str] = None) -> bool:
+    """False once today's recorded spend has reached the budget; for step "review" also once the
+    review has used its paced share (``review_allowance``), so the cheaper steps keep the rest of
+    the budget all day. Fails open: a Mongo error must not switch the AI off (the pipeline would be
+    down anyway)."""
     budget = float(settings.AI_DAILY_BUDGET_USD or 0)
     if budget <= 0:
         return True
     try:
-        spend = await spend_today()
+        spend, review = await _spends()
     except Exception as exc:
         logger.warning("ai_budget: could not read today's spend: %s", exc)
         return True
     if spend < budget:
-        return True
+        return step != "review" or review < review_allowance(budget)
     await _alert_once(spend, budget)
     return False
 
