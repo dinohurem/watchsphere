@@ -106,7 +106,9 @@ def check_offer(
         eff = suggestion.get("currency") or currency
         ratio = P * FX_USD.get(eff, 0) / reference_price_usd
         band_ok = LOW <= ratio <= HIGH
-        if not band_ok and "currency" not in suggestion and not currencies_in(line):
+        # a bare amount of a message whose other prices all state ONE currency (USDT) has that currency: not a guess
+        inherited = (not currencies_in(line)) and currencies_in(message or "") == {currency}
+        if not band_ok and "currency" not in suggestion and not currencies_in(line) and not inherited:
             # no currency written at all: the default was a guess - see whether another one makes the price plausible
             alt = [c for c in ("HKD", "USD", "EUR") if c != currency and LOW <= P * FX_USD[c] / reference_price_usd <= HIGH]
             if alt:
