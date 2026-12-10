@@ -2546,8 +2546,81 @@ def _mask_prices_and_dates(text: str) -> str:
 _RM_SPACE_RE = re.compile(r'(?<![A-Za-z0-9])(RM)[ \t](\d{2,3}(?:-\d{2})?)(?![0-9])', re.IGNORECASE)
 
 
+_GEM_REF_RE = re.compile(r"(?<![a-z0-9])(\d{6})([a-z]*)(?![a-z0-9])")
+_GEM_SEPARATE_G_RE = re.compile(r"^\s+g(?![a-z0-9])")
+_GEM_ROLEX_TOKEN_RE = re.compile(r"(\d{6})([a-z]*)")
+
+
+def _resolve_gem_pair(content: str, matches: list[dict], diag: Optional[dict] = None) -> list[dict]:
+    """Rolex lists a gem-set ("g", diamond hour markers) variant next to the plain one: '126334g Grey Jub' vs
+    '126334 Grey Index Jub', '126508g' vs '126508 Blk', '126518g' vs '126518LN Blk'. Dealers glue a G to the
+    reference of the gem-set watch ('126518G Blk') and write the plain one without it ('126505 Blk', '126515LN
+    Black'). When the candidates are exactly such a pair (one reference stem, gem-set ws_codes and plain ones,
+    nothing else) and the reference the line wrote says which side it is, the descriptors (dial colour, bracelet)
+    pick within that side: exactly one that does not contradict the line wins, otherwise the candidates stay as
+    they were (review). A colour glued to the reference ('126334grey') is no marker; a G apart from it
+    ('126519LN G') is left to review; the white-gold G of a Patek reference is never touched (Rolex, 6 digits)."""
+    if len(matches) < 2 or any((w.get("brand") or "").lower() != "rolex" for w in matches):
+        return matches
+    gem, plain, stems = [], [], set()
+    for w in matches:
+        m = _GEM_ROLEX_TOKEN_RE.fullmatch(_fold((w.get("ws_code") or "").split(" ")[0]))
+        if not m:
+            return matches
+        stems.add(m.group(1))
+        ref_letters = re.sub(r"^\d+", "", re.sub(r"\s+", "", _fold(w.get("reference") or "")))
+        if m.group(2) == "g" and ref_letters != "g":
+            gem.append(w)
+        elif m.group(2) == ref_letters and ref_letters != "g":
+            plain.append((ref_letters, w))
+        else:
+            return matches
+    if len(stems) != 1 or not gem or not plain:
+        return matches
+    stem = next(iter(stems))
+    masked = _mask_prices_and_dates(_normalize_hyphens(content)).lower()
+    written = {(m.group(2), bool(_GEM_SEPARATE_G_RE.match(masked[m.end():])))
+               for m in _GEM_REF_RE.finditer(masked) if m.group(1) == stem}
+    # the glued colour of '126334grey' is no letter code of the reference
+    glued = {}
+    for m in re.finditer(r"(?<![a-z0-9])" + stem + r"[a-z]+(?![a-z0-9])", masked):
+        gm = _GLUED_DESCRIPTOR_RE.match(m.group(0))
+        if gm:
+            glued[m.group(0)[6:]] = (gm.group(1)[6:], m.group(0)[len(gm.group(1)):])
+    if len(written) != 1:
+        return matches
+    letters, separate_g = next(iter(written))
+    if separate_g:
+        return matches
+    extra: list[str] = []
+    if letters in glued:
+        letters, descriptor = glued[letters]
+        extra = [descriptor]
+    if letters == "g":
+        side = gem
+    elif letters == "" or letters in {rl for rl, _ in plain}:
+        side = [w for rl, w in plain if letters in ("", rl)]
+    else:
+        return matches
+    tokens = _clean_text(masked).lower().split() + extra
+    fitting = [w for w in side if not _has_descriptor_conflict(w, tokens)]
+    if len(fitting) != 1:
+        return matches
+    if diag is not None:
+        for key in ("unsure", "reason", "candidates"):
+            diag.pop(key, None)
+    return fitting
+
+
 def match_watch(content: str, watch_index: dict, brand_hint: Optional[str] = None,
                 diag: Optional[dict] = None) -> list[dict]:
+    """Match a listing against the index (see _match_watch_core); a Rolex catalogue pair that differs only by
+    the gem-set variant is settled by the "g" the dealer did or did not write (_resolve_gem_pair)."""
+    return _resolve_gem_pair(content, _match_watch_core(content, watch_index, brand_hint, diag), diag)
+
+
+def _match_watch_core(content: str, watch_index: dict, brand_hint: Optional[str] = None,
+                      diag: Optional[dict] = None) -> list[dict]:
     """Match a single-line or full message content against the watch index.
     Uses pre-compiled combined regex patterns. Prices and dates are masked first so
     '$126000' or '35500 usdt' are never read as references. The brand hint is soft:
@@ -4493,6 +4566,8 @@ def _match_listing_text(text: str, watch_index: dict, brand_hint: Optional[str])
         diag = {}
         matches, fuzzy_score = match_watch_by_ref(refs[0], watch_index, brand_hint=brand_hint,
                                                   line_tokens=tokens, return_fuzzy_score=True, diag=diag)
+        if fuzzy_score is None:
+            matches = _resolve_gem_pair(text, matches, diag)
     return matches, diag, fuzzy_score, extracted
 
 
@@ -4633,6 +4708,8 @@ def parse_stock_list(
             ref, watch_index, brand_hint=line_brand,
             line_tokens=line_tokens, return_fuzzy_score=True, diag=diag,
         )
+        if fuzzy_score is None:
+            watch_matches = _resolve_gem_pair(stripped, watch_matches, diag)
         if not watch_matches:
             diag = {}
             watch_matches = match_watch(stripped, watch_index, brand_hint=line_brand, diag=diag)
