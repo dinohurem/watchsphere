@@ -107,3 +107,10 @@ def _clear_market_caches():
     market_cards.clear_count_cache()
     market_browse.clear_brand_tabs_cache()
     market_browse.clear_ranking_cache()
+
+
+@pytest.fixture(autouse=True)
+def _single_step_ai_review(monkeypatch):
+    """Tests written for the one-model review keep it; tests of the screen step enable it themselves."""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "AI_REVIEW_SCREEN_MODEL", "")

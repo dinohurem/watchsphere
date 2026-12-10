@@ -245,13 +245,13 @@ async def _request_anthropic(client, items: list[dict]) -> Optional[dict]:
     return _parse_json(text)
 
 
-async def _request_openai(client, items: list[dict]) -> Optional[dict]:
+async def _request_openai(client, items: list[dict], model: Optional[str] = None) -> Optional[dict]:
     """Chat Completions, the call surface batch_ai_verify uses for OPENAI_TEXT_MODEL (model,
     messages, max_completion_tokens) plus a strict json_schema response_format. If the model
     rejects response_format, the call is repeated once with the schema in the prompt."""
     from app.services import ai_credit
 
-    model = settings.OPENAI_REVIEW_MODEL
+    model = model or settings.OPENAI_REVIEW_MODEL
     user = build_prompt(items)
     structured = True
     for _ in range(2):
@@ -317,7 +317,50 @@ def combine_passes(passes: list[Optional[dict[str, ReviewDecision]]],
     return out
 
 
+def screen_model(provider: str = "openai") -> Optional[str]:
+    """The cheap model that screens rows before the review model sees them (OpenAI only), or None."""
+    model = (settings.AI_REVIEW_SCREEN_MODEL or "").strip()
+    if provider != "openai" or not model or model == settings.OPENAI_REVIEW_MODEL:
+        return None
+    return model
+
+
 async def _review_with(provider: str, client, items: list[dict]) -> dict[str, ReviewDecision]:
+    """Two steps when a screen model is set (Dec 2026 eval of 600 Unsure rows: gpt-6-luna alone made
+    wrong "sure" matches; gpt-6-sol alone cost 14x as much). The cheap model looks at every row; the
+    rows it is not sure about stay unsure without a call to the expensive model, and a row it is sure
+    about is matched only when the review model independently picks the same watch."""
+    screen = screen_model(provider)
+    if not screen:
+        return await _review_passes(provider, client, items)
+    if not await ai_budget.allowed("review"):
+        return _budget_decisions(items)
+    payload = await _request_openai(client, shuffled_for_pass(items, 99), screen)
+    if payload is None:  # the screen failed: the review model decides alone, as without a screen
+        return await _review_passes(provider, client, items)
+    first = parse_decisions(payload, items)
+    out: dict[str, ReviewDecision] = {}
+    for item in items:
+        d = first[item["id"]]
+        if not d.sure:
+            out[item["id"]] = ReviewDecision(False, None, d.reason or "AI was not sure", cacheable=d.cacheable)
+    sure_items = [i for i in items if first[i["id"]].sure]
+    if not sure_items:
+        return out
+    confirmed = await _review_passes(provider, client, sure_items)
+    for item in sure_items:
+        rid = item["id"]
+        c = confirmed.get(rid)
+        if c is None:
+            out[rid] = ReviewDecision(False, None, "AI review incomplete", cacheable=False)
+        elif c.sure and c.ws_code != first[rid].ws_code:
+            out[rid] = ReviewDecision(False, None, "AI models disagreed on the watch")
+        else:
+            out[rid] = c
+    return out
+
+
+async def _review_passes(provider: str, client, items: list[dict]) -> dict[str, ReviewDecision]:
     request = _request_openai if provider == "openai" else _request_anthropic
 
     async def one_pass(n: int) -> Optional[dict[str, ReviewDecision]]:
@@ -372,8 +415,10 @@ def _review_model() -> str:
     """The model the preferred provider reviews with, plus the pass count: a verdict from one pass
     is not the verdict of two agreeing passes."""
     usable = providers()
-    model = settings.ANTHROPIC_REVIEW_MODEL if usable and usable[0] == "anthropic" else settings.OPENAI_REVIEW_MODEL
-    return f"{model}x{review_passes()}"
+    if usable and usable[0] == "anthropic":
+        return f"{settings.ANTHROPIC_REVIEW_MODEL}x{review_passes()}"
+    screen = screen_model("openai")
+    return f"{screen + '>' if screen else ''}{settings.OPENAI_REVIEW_MODEL}x{review_passes()}"
 
 
 def _verdict_key(item: dict, model: str) -> str:

@@ -169,6 +169,10 @@ class Settings(BaseSettings):
     # chosen one is out of credit and the other has a key, the other takes over for that batch.
     AI_REVIEW_PROVIDER: str = "openai"
     OPENAI_REVIEW_MODEL: str = "gpt-6-sol"
+    # Cheap model that screens every review row first (OpenAI only; empty disables). Rows it is not
+    # sure about go to Unsure without a gpt-6-sol call; a row it is sure about is matched only when
+    # OPENAI_REVIEW_MODEL independently picks the same watch (ai_review._review_with).
+    AI_REVIEW_SCREEN_MODEL: str = "gpt-6-luna"
     # Independent review passes per batch; a row counts as sure only when every pass agrees.
     AI_REVIEW_PASSES: int = 2
     # Review batches in flight at once per upload (OpenAI rate limits are the ceiling). At 8,
