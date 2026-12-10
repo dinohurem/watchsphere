@@ -321,7 +321,7 @@ async def _review_with(provider: str, client, items: list[dict]) -> dict[str, Re
     request = _request_openai if provider == "openai" else _request_anthropic
 
     async def one_pass(n: int) -> Optional[dict[str, ReviewDecision]]:
-        if not await ai_budget.allowed():  # checked before every call, not only per export
+        if not await ai_budget.allowed("review"):  # checked before every call, not only per export
             raise _BudgetError
         view = shuffled_for_pass(items, n)
         payload = await request(client, view)
