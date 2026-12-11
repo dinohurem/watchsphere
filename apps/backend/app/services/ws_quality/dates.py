@@ -73,6 +73,11 @@ _FULL_DATE_RE = re.compile(
     r"(?<![0-9a-z/.\-])(?:0?[1-9]|[12]\d|3[01])\s?[/.\-]\s?(?:0?[1-9]|1[0-2])\s?[/.\-]\s?" + _YEAR4 + r"(?![0-9])")
 
 
+# "date 30/11/2026", "card date: 30.11.2026": the dealer labels the full date as the card's date
+_LABELLED_DATE_RE = re.compile(
+    r"(?<![a-z])date\s*[:\-]?\s*(?:0?[1-9]|[12]\d|3[01])\s?[/.\-]\s?(0?[1-9]|1[0-2])\s?[/.\-]\s?(" + _YEAR4 + r")(?![0-9])")
+
+
 @dataclass
 class DateRead:
     year: Optional[int] = None
@@ -122,6 +127,8 @@ def _written_year(low: str) -> Optional[int]:
 def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
     """Year and month of a line (prices already masked by the caller)."""
     low = _UNTIL_DATE_RE.sub(" ", (text or "").lower())
+    # a full date the dealer calls "date" is the card date: read it as month/year (not dropped as a post date)
+    low = _LABELLED_DATE_RE.sub(lambda m: f" {int(m.group(1))}/{m.group(2)} ", low)
     low = _FULL_DATE_RE.sub(" ", low)       # a post date ("02/12/2026", "02/ 12 / 2026") is no card date
     month: Optional[int] = None
     kind: Optional[str] = None

@@ -68,7 +68,9 @@ _YEAR4 = re.compile(r"(?<![A-Za-z0-9$€£¥])(?<!\d[.,])((?:19|20)\d{2})(?![\d]
 _DEDUCT = re.compile(r"(?<![\w.,/])-\s*(\d{1,2}(?:\.\d)?)(?![\d.,%/])|(?<![\d.,])(\d{1,2}(?:\.\d)?)\s*(links?\b|off\b)", re.I)
 # "22y", "25 Year Warranty Card", "12-year card": a card year in two digits. Not "for 24 years": a
 # duration as often as a year, so the parser leaves it alone and the audit does not demand it.
-_YEAR2_Y = re.compile(r"(?<![\d.,])(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS]?)?)(?![a-zA-Z])")
+# "21yHK$226,800": the year glued to the currency that follows it
+_YEAR2_Y = re.compile(r"(?<![\d.,])(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS]?)?)"
+                      r"(?:(?![a-zA-Z])|(?=(?:hk\$|us\$|hkd|usdt|usd|eur|aed|chf|sgd|gbp)(?![a-z])))", re.I)
 # "2025.2", "2024.12": year and month with a dot (not "2025.5k", a price)
 _YEAR_DOT_MONTH = re.compile(r"(?<![\d.,])((?:19|20)\d{2})\.(1[0-2]|0?[1-9])(?!\d)(?!\s*[kKmM](?![a-zA-Z]))")
 # "Sep-25", "Aug 2025"
@@ -430,6 +432,10 @@ def _section_headers(lines: list[str]) -> list[Optional[str]]:
     return out
 
 
+# "HKretail 188500", "RRP 52000": the list price a discount line below it is taken from, no watch line
+_RETAIL_LINE = re.compile(r"(?<![a-z])(?:hk|us|eu)?(?:retail|rrp|msrp|hkr|list\s*price)(?![a-z])", re.I)
+
+
 def check_block(order: dict, text: str, lines: list[str]) -> list[dict]:
     if len([ln for ln in lines if ln.strip()]) < 2 or not order.get("price"):
         return []
@@ -445,7 +451,7 @@ def check_block(order: dict, text: str, lines: list[str]) -> list[dict]:
     # the watch line above, inside the block (an empty line ends it)
     j = i - 1
     while j >= 0 and lines[j].strip():
-        if watch_tokens(lines[j]):  # not a date, a stock id ("🔖 17554") or a "388000 USDT" price line
+        if watch_tokens(lines[j]) and not _RETAIL_LINE.search(lines[j]):  # not a date, a stock id ("🔖 17554") or a "388000 USDT" price line
             if mentions_ref(lines[j], refs):
                 return []
             return [_finding("WRONG_BLOCK", order,
@@ -457,6 +463,24 @@ def check_block(order: dict, text: str, lines: list[str]) -> list[dict]:
 
 def _discount_code(kind: str) -> str:
     return {"links": "DISCOUNT_FROM_LINKS", "off": "DISCOUNT_WITHOUT_PERCENT"}.get(kind, "DISCOUNT_BARE_MINUS")
+
+
+_BARE_MINUS_THEN_DATE = re.compile(r"(?<![\w.,/])-\s*(\d{1,2}(?:\.\d)?)\s+(?:[nNwW]\s*)?(?:1[0-2]|0?[1-9])\s*/\s*(?:\d{4}|\d{2})(?![\d/])")
+
+
+def _list_price_bare_minus_date(own: str, price: Optional[float]) -> set[float]:
+    """Bare minus numbers of the dealer-list form 'REF $listprice -NN 6/2026' that the offer applied as a percent:
+    the stored price is a listed number less NN %. That form is a valid discount (the date after it shows the
+    number is not a link count or a stray figure), so those numbers are not findings."""
+    ok: set[float] = set()
+    if not price:
+        return ok
+    nums = [v for _t, v, _m in line_numbers(own) if v >= 1000]
+    for m in _BARE_MINUS_THEN_DATE.finditer(own):
+        p = float(m.group(1))
+        if any(_close(v * (1 - p / 100.0), price, 0.0005) for v in nums):
+            ok.add(p)
+    return ok
 
 
 def check_discount(order: dict, text: str, lines: list[str]) -> list[dict]:
@@ -472,6 +496,11 @@ def check_discount(order: dict, text: str, lines: list[str]) -> list[dict]:
         return []
     shown = _best_line(order, lines)
     remarks = order.get("remarks") or ""
+    valid_bare = _list_price_bare_minus_date(own, price)
+    if valid_bare:
+        deds = [(q, k) for q, k in deds if not (k == "minus" and q in valid_bare)]
+        if not deds:
+            return []
     for m in _REMARK_PCT.finditer(remarks):
         p = float(m.group(1).replace(",", "."))
         if any(abs(q - p) < 0.01 for q in pcts):
