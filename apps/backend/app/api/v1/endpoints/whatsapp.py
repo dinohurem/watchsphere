@@ -1088,6 +1088,7 @@ async def import_order_rows(
                     or (currency or "").upper() != (existing_order.currency or "").upper()
                 )
                 if price_changed:
+                    existing_order.listing_at = posted  # this row's listing is stored
                     # Applied after the cross-record price check; an outlier keeps the old offer.
                     price_updates.append((existing_order, {
                         "price": price, "currency": currency, "usd_price": usd_price,
@@ -1098,8 +1099,10 @@ async def import_order_rows(
                 # and bring an expired offer back. Its listing is already stored: dealers repost whole
                 # price lists every hour (12x the same line a day), so a new listing only comes
                 # once the stored one is LISTING_REFRESH_DAYS old (keeps it inside the retention).
-                if existing_order.created_at and posted - existing_order.created_at < LISTING_REFRESH:
+                if existing_order.listing_at and posted - existing_order.listing_at < LISTING_REFRESH:
                     listing_docs.pop()
+                else:
+                    existing_order.listing_at = posted
                 _apply_reading(existing_order, reading_now, order_type.value, now)
                 if existing_order.status != OrderStatus.HELD:  # a held offer waits for its decision
                     existing_order.status = OrderStatus.ACTIVE
@@ -1147,6 +1150,7 @@ async def import_order_rows(
                 description=ws_code if ws_code != order_reference else None,
                 status=OrderStatus.ACTIVE,
                 created_at=message_timestamp or now,
+                listing_at=message_timestamp or now,
                 first_seen_at=now,
                 last_seen_at=now,
                 expires_at=lifecycle.expires_at(order_type.value, message_timestamp or now),

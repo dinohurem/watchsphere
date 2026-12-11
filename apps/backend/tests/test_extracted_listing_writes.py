@@ -58,3 +58,16 @@ def test_only_import_id_is_indexed():
     from app.models.whatsapp_import import ExtractedWatchListing
 
     assert ExtractedWatchListing.Settings.indexes == ["import_id"]
+
+
+@pytest.mark.asyncio
+async def test_hourly_reposter_gets_a_fresh_listing_at_least_every_three_days(odb):
+    from app.models.whatsapp_import import ExtractedWatchListing
+
+    for h in range(0, 24 * 7 + 1):  # a week of hourly reposts
+        await _run([_row(posted=_at(BASE, h))])
+    stamps = sorted(l.message_timestamp for l in await ExtractedWatchListing.find_all().to_list())
+    assert 3 <= len(stamps) <= 4  # not one per hour
+    assert stamps[0] == BASE
+    assert all(b - a <= timedelta(days=3, hours=1) for a, b in zip(stamps, stamps[1:]))
+    assert BASE + timedelta(days=7) - stamps[-1] <= timedelta(days=3, hours=1)
