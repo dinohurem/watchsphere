@@ -81,7 +81,7 @@ class OfferType(str, Enum):
 
 class ExtractedWatchListing(Document):
     """Watch listings extracted from WhatsApp messages"""
-    import_id: str = Field(..., index=True)
+    import_id: str
     message_id: Optional[str] = None
 
     # Watch info
@@ -119,10 +119,9 @@ class ExtractedWatchListing(Document):
 
     class Settings:
         name = "extracted_watch_listings"
+        # brand / reference / offer_type / country_code were indexed too, but every read filters them
+        # with a case-insensitive regex or sorts by time, so the indexes saw 0 operations in
+        # production while costing a write each per insert. Existing ones are dropped by hand.
         indexes = [
             "import_id",
-            "brand",
-            "reference",
-            "offer_type",
-            "country_code",
         ]
