@@ -187,6 +187,10 @@ class Settings(BaseSettings):
     # Share of that budget the AI review (the expensive step) may use, released evenly over the UTC
     # day, so verification, matching and image analysis keep AI the whole day (ai_budget.allowed).
     AI_REVIEW_BUDGET_SHARE: float = 0.6
+    # A repost refreshes a live offer's post time at most this often. Dealers repost the same stock
+    # list hourly in many groups; an offer lives 10 days, so refreshing it every hour only costs
+    # writes (about a million order updates a day). Expired offers always come back on a repost.
+    REPOST_REFRESH_MIN_HOURS: float = 6
     # USD per million tokens, {model: {"in": .., "out": ..}}, used only to turn the usage the APIs
     # report into dollars for the budget. THESE DEFAULTS ARE ASSUMPTIONS: check them against the
     # OpenAI price list and override via the AI_PRICES_PER_MTOK env var (JSON). A model that is not

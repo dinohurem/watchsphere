@@ -1964,7 +1964,10 @@ async def _refresh_reposts(reposts: list[dict]) -> tuple[int, list[dict]]:
     Only an offer the line really supports is refreshed: its price (and a year the line writes)
     must still follow from the line. Otherwise the offer holds an old or wrong reading, the repost
     must not keep it alive, and the message goes back to the generator to be read again (the import
-    then overwrites the offer with the new reading). Returns (refreshed offers, messages to re-parse)."""
+    then overwrites the offer with the new reading). A live offer refreshed less than
+    ``REPOST_REFRESH_MIN_HOURS`` before the repost is left alone (hourly reposts in many groups cost
+    about a million writes a day otherwise). Returns (refreshed offers, messages to re-parse)."""
+    from app.core.config import settings
     from app.models.order import Order, OrderStatus
     from app.services import offer_lifecycle as lifecycle
     from app.services.wtb_wts_service import extract_phone_number
@@ -1975,6 +1978,7 @@ async def _refresh_reposts(reposts: list[dict]) -> tuple[int, list[dict]]:
         if phone:
             by_phone.setdefault(phone, []).append(m)
     now = datetime.utcnow()
+    min_gap = timedelta(hours=max(0.0, float(getattr(settings, "REPOST_REFRESH_MIN_HOURS", 0) or 0)))
     ops = []
     reparse: dict[int, dict] = {}
     for phone, msgs in by_phone.items():
@@ -1998,6 +2002,9 @@ async def _refresh_reposts(reposts: list[dict]) -> tuple[int, list[dict]]:
                 continue
             if o.get("created_at") and ts <= o["created_at"]:
                 continue
+            if (o.get("status") == OrderStatus.ACTIVE.value and o.get("created_at")
+                    and ts - o["created_at"] < min_gap):
+                continue  # refreshed recently enough: the post time moves on a later repost
             ops.append(UpdateOne({"_id": o["_id"]}, {"$set": {
                 "created_at": ts, "updated_at": now, "last_seen_at": now,
                 "expires_at": lifecycle.expires_at(o.get("order_type") or "sell", ts),
