@@ -1504,9 +1504,11 @@ async def _delete_unused_images(candidates: set[str], batch: int = 5000) -> int:
     in_use: set[str] = set()
     for i in range(0, len(images), batch):
         chunk = images[i:i + batch]
-        in_use.update(await coll.distinct("image_id", {"image_id": {"$in": chunk}}))
+        # "$type": "string" lets both queries use their partial index (only rows with a photo)
+        in_use.update(await coll.distinct("image_id", {"image_id": {"$in": chunk, "$type": "string"}}))
         urls = [image_url(x) for x in chunk]
-        async for o in Order.get_motor_collection().find({"source_image": {"$in": urls}}, {"source_image": 1}):
+        async for o in Order.get_motor_collection().find({"source_image": {"$in": urls, "$type": "string"}},
+                                                         {"source_image": 1}):
             in_use.add(o["source_image"].rsplit("/", 1)[-1])
     deleted = 0
     for image_id in set(images) - in_use:

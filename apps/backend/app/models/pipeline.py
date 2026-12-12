@@ -54,6 +54,8 @@ class PipelineUpload(Document):
             # "status" index it read every finished upload (70k) for one, the Atlas query-targeting alert.
             [("status", 1), ("processed_at", -1)],
             [("status", 1), ("processed_to", -1)],
+            # ... and its "processed in the last hour" count (a full scan of every upload, once a minute)
+            [("processed_at", -1)],
         ]
 
 
@@ -130,6 +132,10 @@ class PipelineItem(Document):
     class Settings:
         name = "pipeline_items"
         indexes = [
+            # Storage clean-up (every 6 h): is a photo still used by a review item? Was a full scan (1.37M).
+            # Partial: only the ~3 % of items that have a photo (the query states the same $type).
+            IndexModel([("image_id", ASCENDING)], name="image_id_str",
+                       partialFilterExpression={"image_id": {"$type": "string"}}),
             [("kind", 1), ("status", 1), ("created_at", -1)],
             [("kind", 1), ("text_key", 1)],
             # Atlas "Query Targeting" alerts (Dec 2026): these read 100k-700k items to return a few.

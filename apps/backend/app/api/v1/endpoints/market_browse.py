@@ -344,10 +344,15 @@ async def _compute_brand_tabs() -> list:
     if not brands:
         return []
 
-    order_rows = await Order.get_motor_collection().aggregate([
+    brand_pipeline = [
         {"$match": {"status": OrderStatus.ACTIVE.value}},
         {"$group": {"_id": {"$toLower": "$brand"}, "n": {"$sum": 1}}},
-    ]).to_list(length=None)
+    ]
+    ocol = Order.get_motor_collection()
+    try:  # covered by {status, brand}: no offer is read (Atlas query-targeting alert, Dec 2026)
+        order_rows = await ocol.aggregate(brand_pipeline, hint="status_1_brand_1").to_list(length=None)
+    except Exception:  # index not built yet
+        order_rows = await ocol.aggregate(brand_pipeline).to_list(length=None)
     active = {r["_id"]: r["n"] for r in order_rows if r.get("_id")}
 
     def key(b: str):
