@@ -25,6 +25,7 @@ from app.models.whatsapp_import import (
     WhatsAppImport, WhatsAppMessage, ExtractedWatchListing, ImportStatus, OfferType
 )
 from app.services.wtb_wts_service import validate_price, BRAND_MIN_PRICES, DEFAULT_MIN_PRICE
+from app.services.parser_rev import PARSER_REV
 from app.services.price_sanity import PriceRow, find_price_outliers, to_usd
 
 logger = logging.getLogger(__name__)
@@ -478,7 +479,7 @@ def _line_keys_of(o) -> set:
 _READING_FIELDS = (
     "price", "currency", "usd_price", "condition", "condition_raw", "year", "watch_month", "year_raw",
     "date_from_photo", "remarks", "notes", "firm_order", "source_text", "source_image", "source_group",
-    "source_run_id", "match_method", "ai_reason", "description", "country_code", "country_name",
+    "source_run_id", "match_method", "ai_reason", "description", "country_code", "country_name", "parser_rev",
 )
 
 
@@ -991,6 +992,7 @@ async def import_order_rows(
                 "ai_reason": row_meta.get("ai_reason"),
                 "description": ws_code if ws_code != order_reference else None,
                 "country_code": country_code, "country_name": country_name if country_code else None,
+                "parser_rev": PARSER_REV,
             }
             claimed = claimed_lines.get((slot[0], dup_ws, dup_phone, posted_at_str), {})
 
@@ -1143,6 +1145,7 @@ async def import_order_rows(
                 watch_month=watch_month,
                 year_raw=year_raw,
                 date_from_photo=bool(row_meta.get("date_from_photo")) and bool(watch_year),
+                parser_rev=PARSER_REV,
                 condition_raw=condition_raw,
                 firm_order=firm_order and offer_type == OfferType.WTB,
                 remarks=remarks or None,

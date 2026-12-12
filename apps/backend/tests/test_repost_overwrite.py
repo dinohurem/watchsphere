@@ -166,10 +166,11 @@ async def pdb(odb):  # noqa: F811
     yield odb
 
 
-async def _stored(price, year, text, created, status="active"):
+async def _stored(price, year, text, created, status="active", parser_rev="current"):
     from app.models.order import Order, OrderStatus
+    from app.services.parser_rev import PARSER_REV
 
-    o = Order(order_type="sell", brand="Rolex", model="S", reference="126610LN", ws_code="126610LN",
+    o = Order(parser_rev=PARSER_REV if parser_rev == "current" else parser_rev, order_type="sell", brand="Rolex", model="S", reference="126610LN", ws_code="126610LN",
               price=price, currency="HKD", year=year, country_code="HK", user_id="a",
               whatsapp_phone="+85212345678", source_text=text, created_at=datetime(2026, 11, 20, 10, 0),
               status=OrderStatus(status))

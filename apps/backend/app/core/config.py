@@ -191,6 +191,10 @@ class Settings(BaseSettings):
     # list hourly in many groups; an offer lives 10 days, so refreshing it every hour only costs
     # writes (about a million order updates a day). Expired offers always come back on a repost.
     REPOST_REFRESH_MIN_HOURS: float = 6
+    # A repost of a line read by an older parser revision (app/services/parser_rev.py) is read again
+    # once, so parser fixes reach the offers dealers keep reposting. Off: only a price or year the
+    # line no longer writes triggers a re-read.
+    REPOST_REREAD_ON_PARSER_CHANGE: bool = True
     # USD per million tokens, {model: {"in": .., "out": ..}}, used only to turn the usage the APIs
     # report into dollars for the budget. THESE DEFAULTS ARE ASSUMPTIONS: check them against the
     # OpenAI price list and override via the AI_PRICES_PER_MTOK env var (JSON). A model that is not
