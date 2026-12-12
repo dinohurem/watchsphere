@@ -50,6 +50,10 @@ class PipelineUpload(Document):
             "status",
             "chat_sha256",
             [("received_at", -1)],
+            # Pipeline status (polled every minute by the admin page): newest finished upload. With the plain
+            # "status" index it read every finished upload (70k) for one, the Atlas query-targeting alert.
+            [("status", 1), ("processed_at", -1)],
+            [("status", 1), ("processed_to", -1)],
         ]
 
 

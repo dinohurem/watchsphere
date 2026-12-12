@@ -80,4 +80,6 @@ class WtbWtsRun(Document):
             "status",
             "created_at",
             "mode",
+            # expired-file cleanup (was a full scan of every run, 46k read for 0 found)
+            "files_expire_at",
         ]

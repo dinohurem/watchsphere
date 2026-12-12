@@ -3386,6 +3386,8 @@ _N_DATE = re.compile(r"(?<![A-Za-z0-9])N\s?(?:0?[1-9]|1[0-2])(?:\s?[/.\-]\s?(?:2
 _WTS_USED_RE = re.compile(
     r"(?<![a-z])(?:like\s*new|as\s*new|used|pre[\s-]?owned|polished|scratch\w*|worn)(?![a-z])"
     r"|(?<![\d.,])9\d\s*%(?!\s*(?:off|deposit|discount))|二手"
+    # "- Mint 04/2016", "mint condition": a used grade. Not "mint green" / "mint jub" (a dial colour).
+    r"|(?:(?<=-\s)|(?<=-)|(?<=–\s))mint(?![a-z])(?!\s*(?:green|dial|jub|oys))|(?<![a-z])mint\s*cond\w*"
 )
 _WTS_UNWORN_RE = re.compile(
     r"(?<![a-z])(?:brand\s*new|bnib|b\.n\.i\.b|unworn|un-worn|nos|fresh|sealed|stickers?|stickered|unsized|new)(?![a-z])"
@@ -4463,6 +4465,69 @@ def _listing_header_condition(scope: str, mode: str, ctx: dict) -> tuple[Optiona
     return cond, "\n".join(lines[first:])
 
 
+def _ref_key(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def _own_watch_line(scope: str, watch: Optional[dict]) -> Optional[str]:
+    """The one line of a multi-line scope that names the matched watch (its reference or WS code), else None."""
+    if not watch:
+        return None
+    keys = set()
+    for field in ("ws_code", "reference"):
+        first = (watch.get(field) or "").split()
+        if first:
+            keys.add(_ref_key(first[0]))
+            keys.add(_ref_key(re.split(r"[.\-]", first[0])[0]))
+    keys = {k for k in keys if len(k) >= 4 and re.search(r"\d", k)}
+    if not keys:
+        return None
+    hits = [ln for ln in scope.split("\n") if ln.strip() and any(k in _ref_key(ln) for k in keys)]
+    return hits[0] if len(hits) == 1 else None
+
+
+_YEARISH_RE = re.compile(r"(?<![\d])(?:19|20)\d{2}(?![\d])|(?<![\d])\d{2}[ \t]?y(?:rs?|ears?)?(?![a-z])|"
+                         r"(?<![\d/.])\d{1,2}[/.\-]\d{2,4}(?![\d])|(?<![a-z])[nw][ \t]?\d{1,2}(?![\d])", re.I)
+
+
+def _own_line_wins(row: dict, scope: str, ctx: dict, watch: Optional[dict]) -> None:
+    """A year or condition written on the watch's own line beats one from the lines around it.
+
+    "2018y / 26331st blue $310,000, 2023y" is 2023, and "<other watch> - New (Open) - $520,000 / RM011 RG -
+    Mint 04/2016 - $150,000" is the RM011 in mint (used) condition: the "New" belongs to the watch above."""
+    own = _own_watch_line(scope, watch)
+    if not own or own.strip() == scope.strip():
+        return
+    mode = ctx["mode"]
+    _raw, own_my = _resolve_month_year(own, mode, ctx["ref_month"], ctx["ref_year"])
+    if own_my and re.search(r"\d{4}|/\d{2}", own_my):
+        row["Monat/Jahr"] = own_my
+    # only a condition the line WRITES ("Mint", "used", "new"): one inferred from an old year must not beat a
+    # header ("ROLEX NEW / 116505 Black 2023 $410k" stays new)
+    worded = _YEARISH_RE.sub(" ", own)
+    own_cond = extract_condition_from_line(worded, None, mode, ctx["ref_year"])
+    if own_cond:
+        row["Zustand"] = own_cond
+
+
+def _own_price_scope(scope: str, watch: Optional[dict], sender_country: Optional[str]) -> str:
+    """The text the price is read from. When the watch's own line has a price and a line ABOVE it has one too,
+    the line above is another watch ("<other watch> - New - $520,000 / RM011 - Mint 04/2016 - $150,000"):
+    read from the own line on. Otherwise the whole scope, as before."""
+    if "\n" not in scope:
+        return scope
+    own = _own_watch_line(scope, watch)
+    if not own:
+        return scope
+    lines = scope.split("\n")
+    idx = lines.index(own)
+    if not idx or not _extract_price_from_line_basic(own, sender_country)[0]:
+        return scope
+    if not any(_extract_price_from_line_basic(ln, sender_country)[0] for ln in lines[:idx]):
+        return scope
+    return "\n".join(lines[idx:])
+
+
 def _fill_fields(row: dict, scope: str, ctx: dict, watch: Optional[dict], *, line_level: bool,
                  section_condition: Optional[str] = None, location_text: Optional[str] = None,
                  extra_remarks: str = "") -> list[str]:
@@ -4481,6 +4546,8 @@ def _fill_fields(row: dict, scope: str, ctx: dict, watch: Optional[dict], *, lin
         row["Zustand"] = wts_condition(body, header_cond, ctx["ref_year"]) or ""
     else:
         row["Zustand"] = extract_condition(scope, mode, ref_year=ctx["ref_year"]) or ""
+    if not line_level and "\n" in scope:
+        _own_line_wins(row, scope, ctx, watch)
 
     remarks = normalize_remarks(scope, mode)
     loc = extract_location_remarks(location_text or scope, mode)
@@ -4495,7 +4562,8 @@ def _fill_fields(row: dict, scope: str, ctx: dict, watch: Optional[dict], *, lin
         rule_reason = None
         _apply_wtb_fields(row, wtb)
     else:
-        info = price_info(scope, ctx["sender_country"], line_level=line_level)
+        price_scope = scope if line_level else _own_price_scope(scope, watch, ctx["sender_country"])
+        info = price_info(price_scope, ctx["sender_country"], line_level=line_level)
         price, currency, rule_reason = apply_list_price_rule(info, watch, ctx.get("rates"))
     if rule_reason:
         reasons.append(rule_reason)
