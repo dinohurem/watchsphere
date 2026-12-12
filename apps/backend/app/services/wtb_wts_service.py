@@ -2931,7 +2931,9 @@ def _is_price_token(token: str, line: str) -> bool:
 
 
 _REF_SHAPES_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:\d{2,4}(?:\.\d{1,4}){3,6}|\d{5,6}[A-Za-z]{1,6}|\d{4}/\d{1,4}[A-Za-z]{0,3}(?:-\d{3})?|\d{4}[A-Za-z]{1,3}(?:-\d{3})?)(?![A-Za-z0-9])")
+    r"(?<![A-Za-z0-9])(?:\d{2,4}(?:\.\d{1,4}){3,6}|\d{5,6}[A-Za-z]{1,6}|\d{4}/\d{1,4}[A-Za-z]{0,3}(?:-\d{3})?|\d{4}[A-Za-z]{1,3}(?:-\d{3})?"
+    # Patek reference with a space for the slash: '5990 1423g' (5990/1423G), '5260 355r' (5260/355R)
+    r"|[4-7]\d{3}[ \t]\d{3,4}[GgRrJjPp])(?![A-Za-z0-9])")
 
 
 # '6800USD', '16100usdt', '12k' - an amount glued to its currency or unit is never a reference
@@ -3065,6 +3067,12 @@ def price_info(text: str, sender_country: Optional[str] = None, line_level: bool
 
     # The digits of a reference are never the base of a discount: '81015-52-002-52A 320k HKD' is not 81015 -52 %.
     d = find_discount(mask_references(t, _reference_tokens(t)))
+    if not d:
+        # ... but '176500-25%' is no reference: a hyphenated number with a percent sign right behind it is a list
+        # price less a discount (Bvlgari lists: 'Bvlgari 103149 / 176500-25%')
+        d = find_discount(t)
+        if d and not d.percent_sign:
+            d = None
     if d:
         tag = d.currency_tag
         if tag == "$":
@@ -3079,8 +3087,11 @@ def price_info(text: str, sender_country: Optional[str] = None, line_level: bool
             info.update(price=None, currency=cur, discount_pct=d.pct, base_price=base,
                         discount_error=f"Impossible discount -{d.pct:g}% on {d.base:,} {cur}")
             return info
+        # A bare "-17" (no %) is the dealer's own list-price-minus-discount form: always applied. The catalogue
+        # list-price check below only judges a written "%" (a bare one used to be kept as "already net" whenever
+        # the catalogue list price happened to sit ~17% higher, so one list was read two ways).
         info.update(price=f"{d.price:,}", currency=cur, discount_pct=d.pct, base_price=base,
-                    needs_list_check=True)
+                    needs_list_check=d.percent_sign)
         return info
 
     p, c = _base(t)
@@ -3756,6 +3767,9 @@ def _has_reflike_token(line: str) -> bool:
 _BARE_REF_NUMBER_RE = re.compile(r"(?<![\w.,$/\-])(?:\d{5,8}[A-Za-z]{0,3}|\d{2,3}\.\d{3}|(?!(?:19[5-9]|20[0-4])\d)\d{3,4}(?!\w))(?![\w.,/\-]*\d)(?![kKmM]\b)")
 
 
+_HYPHEN_DIGITS_REF_RE = re.compile(r"(?<![\w.,$/])-?\d{3,5}-\d{2,3}(?:[-/]\d{1,3})*(?![\w])(?!\s?%)")
+
+
 _WRITTEN_YEAR_RE = re.compile(r"(?<![\w.])(?:(?:19|20)\d\d|\d{2}|\d{3}(?=\s?years?(?![a-z])))\s?(?:y|yr|yrs|year|years)(?![a-z])", re.I)
 
 
@@ -3778,6 +3792,9 @@ def _has_foreign_ref_token(line: str) -> bool:
     # Rolex style reference + dial code, '128348-0037', '279384-0017': a reference the catalogue does not know
     # by this spelling (a line the catalogue knows exactly is never asked here)
     if _DIAL_CODE_REF_RE.search(_normalize_hyphens(_clean_text(line))):
+        return True
+    # Ulysse Nardin style, '1713-139', '266-66-3/42': digit groups joined by hyphens
+    if _HYPHEN_DIGITS_REF_RE.search(_mask_prices_and_dates(_normalize_hyphens(_clean_text(line)))):
         return True
     # '618000hkd 78800USDT': two prices written one behind the other, no reference among them
     masked = _mask_prices_and_dates(_AMOUNT_WITH_CURRENCY_RE.sub(" ", _normalize_hyphens(_clean_text(line))))
@@ -3806,8 +3823,22 @@ def _foreign_flags(lines: list[str], watch_index: dict) -> list[bool]:
                     and (_line_priced(l) or extract_year_from_line(l) or extract_month_year_from_text(l)))
 
     flags: list[bool] = []
+    # an unknown watch's reference line, a remark line or two, then its price ('PAM00911 / used full set / hkd
+    # 70500'): the whole run is that watch's - the remark lines carry its condition, the price is its price
+    run: set[int] = set()
     for i, l in enumerate(lines):
-        foreign = _is_foreign_listing_line(l, watch_index)
+        if (i not in run and l.strip() and not detect_brand_header(l) and not find_references(l, watch_index)
+                and _has_foreign_ref_token(l) and not continues(l)):
+            for j in range(i + 1, min(i + 3, len(lines) - 1) + 1):
+                lj = lines[j]
+                if (not lj.strip() or detect_brand_header(lj) or find_references(lj, watch_index)
+                        or _has_foreign_ref_token(lj)):
+                    break
+                if continues(lj):
+                    run.update(range(i, j + 1))
+                    break
+    for i, l in enumerate(lines):
+        foreign = _is_foreign_listing_line(l, watch_index) or i in run
         if not foreign and flags and flags[-1] and continues(l):
             foreign = True
         # the unknown watch's own line may carry no price or year: they come on the line below it
@@ -3852,6 +3883,9 @@ def own_listing_lines(text: str, watch_index: dict) -> str:
     if len(ref_idx) != 1:
         return text
     r = ref_idx[0]
+    # the catalogue reference of a 'Bvlgari 103149' line is no price: its price is on the line below
+    if r in priced and not _line_priced(_strip_ref_tokens(lines[r], find_references(lines[r], watch_index))):
+        priced.discard(r)
     end = r
     if r not in priced:
         below = sorted(i for i in priced if i > r)
@@ -3862,7 +3896,34 @@ def own_listing_lines(text: str, watch_index: dict) -> str:
     while start > 0 and (start - 1) not in priced:
         start -= 1
     others = [i for i in priced if not start <= i <= end]
-    if not any(_has_foreign_ref_token(lines[i]) for i in others):
+    def _foreign_pair(i: int) -> bool:
+        # reference on one line, price on the line below ('116334 Silver Index Oys 2014' / '$62,500 PVC'): a
+        # priced line whose line above is an unpriced, unknown reference number belongs to that other watch
+        if i == 0 or (i - 1) in priced or i - 1 in ref_idx or detect_brand_header(lines[i - 1]):
+            return False
+        above = _WRITTEN_YEAR_RE.sub(" ", lines[i - 1])
+        masked = _mask_prices_and_dates(_normalize_hyphens(_clean_text(above)))
+        return bool(_BARE_REF_NUMBER_RE.search(masked)) and not _line_priced(masked)
+
+    def _named_watch_above(i: int) -> bool:
+        # 'JLC Used Atmos du Millenaire Marqueterie 500k usdt': a priced line above the known watch that names a
+        # watch of its own in words (no reference the catalogue knows) is that other watch's line
+        if i >= start or find_references(lines[i], watch_index):
+            return False
+        words = [w for w in re.findall(r"[A-Za-z]{3,}", _clean_text(lines[i])) if w.lower() not in _NOT_A_NAME_WORD]
+        return len(words) >= 4
+
+    def _bare_ref_line(i: int) -> bool:
+        # 'Bvlgari 101910': a name and one bare reference number, no currency or k/m - an unknown watch's
+        # reference line (its price is the line below), not a price
+        l = lines[i]
+        if find_references(l, watch_index) or _AMOUNT_WITH_CURRENCY_RE.search(l) or re.search(r"[%$€£]|\d\s?[km]\b", l, re.I):
+            return False
+        nums = re.findall(r"(?<![\w.])\d[\d.,]*", _clean_text(l))
+        return len(nums) == 1 and bool(_BARE_REF_NUMBER_RE.search(l)) and bool(re.search(r"[A-Za-z]{3,}", l))
+
+    if not any(_has_foreign_ref_token(lines[i]) or _foreign_pair(i) or _named_watch_above(i) or _bare_ref_line(i)
+               for i in others):
         return text
     return "\n".join(lines[start:end + 1])
 

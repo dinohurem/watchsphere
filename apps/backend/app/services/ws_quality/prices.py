@@ -219,6 +219,9 @@ def parse_price(
                         bare.append((amount, None, "bare", m.group("num") + (m.group("suf") or "")))
                     continue
         cur = _cur_from_match(m, "p") or _cur_from_match(m, "s")
+        # "Usdt" alone on the line above the price is a label, not this price's currency: "Usdt\n12.350€" is euro
+        if (_cur_from_match(m, "p") and _cur_from_match(m, "s") and "\n" in masked[m.start():m.start("num")]):
+            cur = _cur_from_match(m, "s")
         dollar = (pre == "$") or (post == "$")
         if post and post.lower() == "u" and not cur:
             cur = "USD"

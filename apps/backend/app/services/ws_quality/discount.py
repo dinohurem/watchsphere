@@ -55,6 +55,7 @@ class Discount:
     post: Optional[str]        # currency written after the price
     impossible: bool = False   # over 70 %: a typo, the line goes to review
     span: tuple = (0, 0)
+    percent_sign: bool = True  # False: written bare ("-17 10/2026"), no "%"
 
     @property
     def currency_tag(self) -> str:
@@ -140,13 +141,13 @@ def find_discount(line: str) -> Optional[Discount]:
         if not pc and not m.group("suf") and 1990 <= base <= 2035:
             continue                                  # "hkd 2026-9": a year and its month, not a price and a discount
         if pct > MAX_DISCOUNT:
-            return Discount(int(base), pct, None, m.group("pre"), m.group("post"), True, m.span())
+            return Discount(int(base), pct, None, m.group("pre"), m.group("post"), True, m.span(), pc)
         price = int(base * (1 - pct / 100) + 0.5)
         if m.group("res"):
             res = _amount(m.group("res"), m.group("ressuf"))
             if res and abs(res - price) <= max(base * 0.03, 5):
                 price = int(res)
-        return Discount(int(base), pct, price, m.group("pre"), m.group("post"), False, m.span())
+        return Discount(int(base), pct, price, m.group("pre"), m.group("post"), False, m.span(), pc)
     return None
 
 
