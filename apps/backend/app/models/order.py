@@ -201,6 +201,10 @@ class Order(Document):
             # 917 ms -> ~75 ms on the server for 40 cards, Dec 2026).
             [("ws_code", 1), ("status", 1), ("order_type", 1)],
             "whatsapp_phone",
+            # Pipeline status (polled): newest imported offer. Without it 332k orders are read for one.
+            [("first_seen_at", -1)],
+            # Hourly expiry: live offers past their expiry date (was every live offer, 220k).
+            [("status", 1), ("expires_at", 1)],
         ]
 
     class Config:
