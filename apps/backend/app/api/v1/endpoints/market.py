@@ -19,6 +19,17 @@ def map_watch_to_order_condition(watch_condition: WatchCondition) -> OrderCondit
     return OrderCondition.USED
 
 router = APIRouter()
+
+
+async def _aggregate_hinted(pipeline: list, index: str) -> list:
+    """Order counts per page of cards. With "status" in the $match the planner picked the plain status index and
+    read every live offer (231k) for ~100 rows (Atlas query-targeting alert, Dec 2026): the hint pins the
+    reference / ws_code index. Without that index (a fresh database) the query runs unhinted."""
+    col = Order.get_motor_collection()
+    try:
+        return await col.aggregate(pipeline, hint=index).to_list(None)
+    except Exception:
+        return await col.aggregate(pipeline).to_list(None)
 logger = logging.getLogger(__name__)
 
 
@@ -591,7 +602,7 @@ async def get_aggregated_market_data(
                 {"$group": {"_id": "$reference", "count": {"$sum": 1}}},
             ]
             try:
-                for item in await Order.aggregate(pipeline).to_list():
+                for item in await _aggregate_hinted(pipeline, "reference_1_order_type_1_status_1"):
                     order_counts_by_ref[item["_id"]] = item["count"]
             except Exception:
                 pass
@@ -604,7 +615,7 @@ async def get_aggregated_market_data(
                 {"$group": {"_id": {"ws_code": "$ws_code", "order_type": "$order_type"}, "count": {"$sum": 1}}},
             ]
             try:
-                for item in await Order.aggregate(pipeline).to_list():
+                for item in await _aggregate_hinted(pipeline, "ws_code_1_status_1_order_type_1"):
                     ws = item["_id"]["ws_code"]
                     ot = item["_id"]["order_type"]
                     if ot == OrderType.SELL.value:

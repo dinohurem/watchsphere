@@ -49,6 +49,8 @@ class WhatsAppImport(Document):
             "imported_by",
             "status",
             "created_at",
+            # expired-file cleanup: without it every import is read to find the few with expired files
+            "files_expire_at",
         ]
 
 
