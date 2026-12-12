@@ -73,9 +73,10 @@ _FULL_DATE_RE = re.compile(
     r"(?<![0-9a-z/.\-])(?:0?[1-9]|[12]\d|3[01])\s?[/.\-]\s?(?:0?[1-9]|1[0-2])\s?[/.\-]\s?" + _YEAR4 + r"(?![0-9])")
 
 
-# "date 30/11/2026", "card date: 30.11.2026": the dealer labels the full date as the card's date
+# "date 30/11/2026", "card date: 30.11.2026", "dated 30/11/2026", "date of today (05/12/2026)": the dealer labels
+# the full date as the card's date
 _LABELLED_DATE_RE = re.compile(
-    r"(?<![a-z])date\s*[:\-]?\s*(?:0?[1-9]|[12]\d|3[01])\s?[/.\-]\s?(0?[1-9]|1[0-2])\s?[/.\-]\s?(" + _YEAR4 + r")(?![0-9])")
+    r"(?<![a-z])dated?(?:\s+of\s+today)?\s*[:\-(]?\s*(?:0?[1-9]|[12]\d|3[01])\s?[/.\-]\s?(0?[1-9]|1[0-2])\s?[/.\-]\s?(" + _YEAR4 + r")(?![0-9])")
 
 
 @dataclass

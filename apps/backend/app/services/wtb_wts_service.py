@@ -3096,7 +3096,32 @@ def price_info(text: str, sender_country: Optional[str] = None, line_level: bool
 
     p, c = _base(t)
     info.update(price=p, currency=c)
+    # A discount written BEFORE the price ("Wssa0083 N11 -20% $87200") is a remark: the price is already net
+    # (owner rule). Except when the number is the catalogue list price itself ("WSSA0030, -15%, N10 - HKD 60,000"
+    # with HK list 60,000 is 51,000, it used to show at full retail): apply_list_price_rule applies it then.
+    lone = _discount_before_price(t, p, _base) if p else None
+    if lone:
+        info.update(discount_pct=lone, base_price=p, needs_list_check=True, discount_before=True)
     return info
+
+
+def _discount_before_price(t: str, price: str, base) -> Optional[float]:
+    """The '-NN%' / 'less NN' written on the price's own line, or alone on the line right above it."""
+    lines = [ln for ln in t.split("\n") if ln.strip()]
+    for i, ln in enumerate(lines):
+        if base(ln)[0] != price:
+            continue
+        for cand in (ln, lines[i - 1] if i else None):
+            if cand is None or (cand is not ln and base(cand)[0]):
+                continue
+            pct = lone_discount(cand)
+            if pct and MIN_LONE_DISCOUNT <= pct <= 70:
+                return pct
+        return None
+    return None
+
+
+MIN_LONE_DISCOUNT = 3
 
 
 def apply_list_price_rule(info: dict, watch: Optional[dict], rates: Optional[dict] = None,
@@ -3131,6 +3156,8 @@ def apply_list_price_rule(info: dict, watch: Optional[dict], rates: Optional[dic
             if base_in_lp is None:
                 continue
             if abs(base_in_lp - lp) <= lp * tolerance:
+                if info.get("discount_before"):
+                    return _apply_discount(base, pct), cur, None
                 return info.get("price"), cur, None
             if abs(base_in_lp - lp * (1 - pct / 100)) <= lp * tolerance:
                 return f"{int(round(base)):,}", cur, None

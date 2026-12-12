@@ -49,8 +49,9 @@ _PRICE_TOKEN = re.compile(
 _THOUSANDS = re.compile(r"^\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?$")
 _MEASURE_TOKEN = re.compile(r"^\d{1,2}(?:mm|th|st|nd|rd|x|ct|cts|h)$|^\d{1,4}(?:pcs|pc|pieces|units?|links?|days?|hrs?|carat)$", re.I)
 
+# "Looking to sell / 5208R naked 300k USD" is a sale, not a buy request
 WTB_STRONG = (
-    r"wtb|w\.t\.b|want(?:ed)?\s+to\s+buy|looking\s+(?:for|to\s+buy)|looking|lf|ltb|l\.t\.b|ntq|need\s+to\s+quote|"
+    r"wtb|w\.t\.b|want(?:ed)?\s+to\s+buy|looking\s+(?:for|to\s+buy)|looking(?!\s+to\s+(?:sell|offload|let\s+(?:it\s+)?go|move|part\s+with))|lf|ltb|l\.t\.b|ntq|need\s+to\s+quote|"
     r"searching\s+for|in\s+search\s+of|iso|suche(?:n)?|gesucht|cerco|busco|recherche|收|求购|求"
 )
 # weak words also occur inside sale lines ("need export", "needs a polish", "sold order" as a remark):
