@@ -284,3 +284,51 @@ async def test_a_superseded_offer_is_never_matched_by_an_import(pdb):
     await _run([_row(posted=T1)])
     assert await Order.find({"status": "active"}).count() == 1
     assert (await Order.get(o.id)).status == OrderStatus.EXPIRED
+
+
+# --- refresh throttle: a live offer refreshed recently is not rewritten on every repost --------
+
+@pytest.mark.asyncio
+async def test_a_live_offer_refreshed_recently_is_not_rewritten(pdb, monkeypatch):
+    from app.core.config import settings
+    from app.models.order import Order
+    from app.services import pipeline
+
+    monkeypatch.setattr(settings, "REPOST_REFRESH_MIN_HOURS", 6)
+    o = await _stored(2_018_000, 2022, "5712/1R 22y hkd2.018M", None)  # posted 20.11 10:00
+    await Order.get_motor_collection().update_one({"_id": o.id}, {"$set": {"created_at": datetime(2026, 11, 26, 8, 0)}})
+    n, again = await pipeline._refresh_reposts([_repost("5712/1R 22y hkd2.018M", ts=datetime(2026, 11, 26, 12, 0))])
+    assert n == 0 and again == []
+    assert (await Order.get(o.id)).created_at == datetime(2026, 11, 26, 8, 0)
+    # six hours after the last refresh the repost moves the post time again
+    n, _ = await pipeline._refresh_reposts([_repost("5712/1R 22y hkd2.018M", ts=datetime(2026, 11, 26, 14, 0))])
+    assert n == 1
+    assert (await Order.get(o.id)).created_at == datetime(2026, 11, 26, 14, 0)
+
+
+@pytest.mark.asyncio
+async def test_an_expired_offer_always_comes_back_on_a_repost(pdb, monkeypatch):
+    from app.core.config import settings
+    from app.models.order import Order
+    from app.services import pipeline
+
+    monkeypatch.setattr(settings, "REPOST_REFRESH_MIN_HOURS", 6)
+    o = await _stored(2_018_000, 2022, "5712/1R 22y hkd2.018M", None, status="expired")
+    await Order.get_motor_collection().update_one({"_id": o.id}, {"$set": {"created_at": datetime(2026, 11, 26, 11, 0)}})
+    n, _ = await pipeline._refresh_reposts([_repost("5712/1R 22y hkd2.018M", ts=datetime(2026, 11, 26, 12, 0))])
+    assert n == 1
+    got = await Order.get(o.id)
+    assert got.status.value == "active" and got.created_at == datetime(2026, 11, 26, 12, 0)
+
+
+@pytest.mark.asyncio
+async def test_throttle_off_refreshes_every_repost(pdb, monkeypatch):
+    from app.core.config import settings
+    from app.models.order import Order
+    from app.services import pipeline
+
+    monkeypatch.setattr(settings, "REPOST_REFRESH_MIN_HOURS", 0)
+    o = await _stored(2_018_000, 2022, "5712/1R 22y hkd2.018M", None)
+    await Order.get_motor_collection().update_one({"_id": o.id}, {"$set": {"created_at": datetime(2026, 11, 26, 11, 0)}})
+    n, _ = await pipeline._refresh_reposts([_repost("5712/1R 22y hkd2.018M", ts=datetime(2026, 11, 26, 12, 0))])
+    assert n == 1

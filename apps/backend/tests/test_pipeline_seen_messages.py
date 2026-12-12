@@ -112,6 +112,9 @@ async def test_the_same_list_in_two_groups_at_once_is_parsed_once(sdb, monkeypat
 
     from app.models.order import Order, OrderStatus, OrderType
 
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "REPOST_REFRESH_MIN_HOURS", 0)  # minutes apart; the throttle has its own tests
     runs, chats = sdb
     msg = "5711/1A N11 hkd 1.1m\n5712/1R 2024 hkd 2.1m"
     started, release = asyncio.Event(), asyncio.Event()
