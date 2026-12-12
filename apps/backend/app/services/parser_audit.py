@@ -184,7 +184,9 @@ def has_n_month(line: str) -> bool:
 
 _REF_TOKEN = re.compile(r"^[A-Za-z]{0,3}\d{3,6}[A-Za-z]{0,6}(?:[-/.][A-Za-z0-9]+)*$")
 _NOT_REF = re.compile(
-    r"^(?:(?:19|20)\d{2}[A-Za-z]{0,4}|\d{2}[yY]|[nNwW]\d{1,2}(?:/\d{2,4})?|\d{1,2}/\d{2,4})$")
+    r"^(?:(?:19|20)\d{2}[A-Za-z]{0,4}|\d{2}[yY]|[nNwW]\d{1,2}(?:/\d{2,4})?|\d{1,2}/\d{2,4}"
+    # "2025.08y", "2025-08", "08.2025": a year and its month, never a reference
+    r"|(?:19|20)\d{2}[./-][nNwW]?\d{1,2}[yY]?|\d{1,2}[./-](?:19|20)\d{2}[yY]?)$")
 
 
 # '250k', 'hkd250k', '1.86m', '570000usdt', 'hkd2.018M': a price, never a reference
