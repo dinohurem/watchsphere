@@ -93,6 +93,9 @@ class Order(Document):
     watch_month: Optional[int] = None  # Month from "Monat/Jahr" CSV field
     # The month/year was read off the warranty card in the dealer's photo, not from the text
     date_from_photo: bool = False
+    # Parser revision that last read this offer's line (app/services/parser_rev.py); a repost of a line
+    # read by an older revision is read again once
+    parser_rev: Optional[str] = None
     size: Optional[str] = None
     movement: Optional[str] = None
     case_material: Optional[str] = None

@@ -31,6 +31,7 @@ from app.services.ws_quality.dates import expand_year
 from app.services.ws_quality.discount import find_discount
 from app.services import offer_dedupe
 from app.services import offer_lifecycle as lifecycle
+from app.services.parser_rev import PARSER_REV
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,8 @@ _MONTH_NAME_YEAR = re.compile(
 # digits of a TAG Heuer reference ("CAZ2012.BA0876"). Only used to accept the parser's year, never to
 # demand one.
 _ANY_YEAR4 = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)(?![.,]\d{3}(?!\d))(?!\.[A-Za-z]{2}\d)(?!\s?[kKmM](?![a-zA-Z]))")
+# "25n10", "26N3": two-digit card year glued in front of the N-month (dates._YY_N_RE), October 2025
+_YY_NMONTH = re.compile(r"(?<![0-9A-Za-z.,/\-])(2[3-7])[nNwW](1[0-2]|0?[1-9])(?![0-9A-Za-z])")
 _YEAR_APOS = re.compile(r"['’](\d{2})(?!\d)")
 # the year part must not be a price: "N6 / 84k N5" is two offers, not June 1984
 _MONTH_YEAR = re.compile(r"(?<![\w/.,])(?:[nNwW]\s*)?(1[0-2]|0?[1-9])\s*/\s*(\d{4}|\d{2})(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
@@ -153,6 +156,8 @@ def written_years(line: str) -> set[int]:
     for m in _YEAR2_Y.finditer(line or ""):
         years.add(2000 + int(m.group(1)))
     for m in _YEAR_APOS.finditer(line or ""):
+        years.add(2000 + int(m.group(1)))
+    for m in _YY_NMONTH.finditer(line or ""):
         years.add(2000 + int(m.group(1)))
     for m in _MONTH_YEAR.finditer(line or ""):
         y = m.group(2)
@@ -272,6 +277,8 @@ def _finding(code: str, order: dict, why: str, line: str) -> dict[str, Any]:
         "condition": cond if isinstance(cond, str) or cond is None else str(cond),
         "remarks": order.get("remarks"),
         "why": why,
+        # read by an older parser: the offer's next repost reads it again (pipeline._refresh_reposts)
+        "stale": order.get("parser_rev") != PARSER_REV,
     }
 
 
@@ -651,6 +658,8 @@ def written_months(text: str) -> set[int]:
     out: set[int] = set()
     for m in _NMONTH_LIST.finditer(text or ""):
         out.add(int(m.group(1)))
+    for m in _YY_NMONTH.finditer(text or ""):
+        out.add(int(m.group(2)))
     for m in _MONTH_DASH_YEAR.finditer(text or ""):
         out.add(int(m.group(1)))
     for m in _MONTH_YEAR.finditer(text or ""):
@@ -845,6 +854,8 @@ def check_condition_line(order: dict, text: str, lines: list[str]) -> list[dict]
     # "like new", "99% new", "almost new" is a worn piece sold as good as new: neither word
     words = _LIKE_NEW.sub(" ", own[0])
     new, used = bool(_NEW_WORD.search(words)), bool(_USED_WORD.search(words))
+    if cond == "Used" and new and _LIKE_NEW.search(own[0]):
+        return []  # "2019, like new - New $800k": the dealer calls it like new, the bare "new" repeats it
     if new == used:
         return []
     if cond == "Unworn" and used:
@@ -910,7 +921,7 @@ def summarise(findings: list[dict], per_code: int = EXAMPLES_PER_CODE) -> tuple[
 _FIELDS = {
     "order_type": 1, "ws_code": 1, "reference": 1, "aliases": 1, "whatsapp_phone": 1, "source_text": 1,
     "price": 1, "currency": 1, "year": 1, "watch_month": 1, "year_raw": 1, "condition": 1, "remarks": 1,
-    "created_at": 1, "updated_at": 1, "last_seen_at": 1, "date_from_photo": 1,
+    "created_at": 1, "updated_at": 1, "last_seen_at": 1, "date_from_photo": 1, "parser_rev": 1,
 }
 
 
@@ -940,7 +951,9 @@ async def run_audit(hours: float = 24, now: Optional[datetime] = None) -> dict[s
     findings = audit_orders(window, peers)
     counts, examples = summarise(findings)
     return {"run_at": now, "since": since, "hours": hours, "checked": len(window),
-            "total_findings": len(findings), "counts": counts, "examples": examples}
+            "total_findings": len(findings), "counts": counts, "examples": examples,
+            "parser_rev": PARSER_REV, "stale_findings": sum(1 for f in findings if f.get("stale")),
+            "stale_counts": summarise([f for f in findings if f.get("stale")], 0)[0]}
 
 
 async def store_report(result: dict[str, Any], trigger: str, emailed: int = 0):
@@ -958,13 +971,20 @@ def email_lines(result: dict[str, Any], per_code: int = 3) -> list[str]:
     important = sum(n for c, n in result["counts"].items() if c not in LOW_PRIORITY)
     lines = [f"{result['checked']} offers checked (last {result['hours']:g} h), {important} finding(s) "
              f"(plus {result['total_findings'] - important} low-priority ones in the full report)."]
+    stale = result.get("stale_counts") or {}
+    important_stale = sum(n for c, n in stale.items() if c not in LOW_PRIORITY)
+    if important_stale:
+        lines.append(f"{important_stale} of the {important} are on offers read by an older parser version; "
+                     "they are read again on their next repost. Marked [old parser] below.")
     for code in CODES:
         n = result["counts"].get(code)
         if not n or code in LOW_PRIORITY:
             continue
-        lines.append(f"{code}: {n}")
+        old = stale.get(code, 0)
+        lines.append(f"{code}: {n}" + (f" ({old} old parser)" if old else ""))
         for ex in result["examples"].get(code, [])[:per_code]:
-            lines.append(f"    {ex.get('ws_code')} | {ex.get('dealer')} | {ex.get('line')} | {ex.get('why')}")
+            mark = " [old parser]" if ex.get("stale") else ""
+            lines.append(f"    {ex.get('ws_code')} | {ex.get('dealer')} | {ex.get('line')} | {ex.get('why')}{mark}")
     return lines
 
 

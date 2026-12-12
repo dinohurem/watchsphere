@@ -14,6 +14,10 @@ class ParserAuditReport(Document):
     total_findings: int = 0
     counts: Dict[str, int] = Field(default_factory=dict)
     examples: Dict[str, List[Dict[str, Any]]] = Field(default_factory=dict)
+    # parser revision at run time; findings on offers read by an older one are "stale" (re-read on repost)
+    parser_rev: str = ""
+    stale_findings: int = 0
+    stale_counts: Dict[str, int] = Field(default_factory=dict)
     trigger: str = "scheduled"  # scheduled | manual
     emailed_to: int = 0
 

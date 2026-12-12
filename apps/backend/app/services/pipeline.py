@@ -1966,12 +1966,20 @@ async def _refresh_reposts(reposts: list[dict]) -> tuple[int, list[dict]]:
     must not keep it alive, and the message goes back to the generator to be read again (the import
     then overwrites the offer with the new reading). A live offer refreshed less than
     ``REPOST_REFRESH_MIN_HOURS`` before the repost is left alone (hourly reposts in many groups cost
-    about a million writes a day otherwise). Returns (refreshed offers, messages to re-parse)."""
+    about a million writes a day otherwise).
+
+    An offer read by an older parser revision (``parser_rev``) is read again too, whatever its fields:
+    the price/year check above misses a wrong month or condition and accepts a year written anywhere in
+    a multi-line message (a neighbour's). It is stamped with the current revision when it is queued, so
+    a line the new reading does not import again (review, held) is re-read once per revision, not on
+    every hourly repost. Returns (refreshed offers, messages to re-parse)."""
     from app.core.config import settings
     from app.models.order import Order, OrderStatus
     from app.services import offer_lifecycle as lifecycle
+    from app.services.parser_rev import PARSER_REV
     from app.services.wtb_wts_service import extract_phone_number
 
+    reread_old_rev = bool(getattr(settings, "REPOST_REREAD_ON_PARSER_CHANGE", True))
     by_phone: dict[str, list[dict]] = {}
     for m in reposts:
         phone = extract_phone_number(m["sender"]) or ""
@@ -1980,6 +1988,7 @@ async def _refresh_reposts(reposts: list[dict]) -> tuple[int, list[dict]]:
     now = datetime.utcnow()
     min_gap = timedelta(hours=max(0.0, float(getattr(settings, "REPOST_REFRESH_MIN_HOURS", 0) or 0)))
     ops = []
+    refreshed = 0  # ops also holds the parser_rev stamps of offers sent to be read again
     reparse: dict[int, dict] = {}
     for phone, msgs in by_phone.items():
         wanted: dict[str, tuple[datetime, dict]] = {}
@@ -1991,7 +2000,7 @@ async def _refresh_reposts(reposts: list[dict]) -> tuple[int, list[dict]]:
         cur = Order.get_motor_collection().find(
             {"whatsapp_phone": phone, "status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value]},
              "superseded_by": None},
-            {"source_text": 1, "order_type": 1, "created_at": 1, "status": 1, "price": 1, "year": 1})
+            {"source_text": 1, "order_type": 1, "created_at": 1, "status": 1, "price": 1, "year": 1, "parser_rev": 1})
         async for o in cur:
             hits = [wanted[k] for k in _line_keys(o.get("source_text")) if k in wanted]
             if not hits:
@@ -2000,18 +2009,23 @@ async def _refresh_reposts(reposts: list[dict]) -> tuple[int, list[dict]]:
             if not lifecycle.reading_matches_line(o.get("price"), o.get("year"), o.get("source_text")):
                 reparse[id(msg)] = msg
                 continue
+            if reread_old_rev and o.get("parser_rev") != PARSER_REV:
+                reparse[id(msg)] = msg
+                ops.append(UpdateOne({"_id": o["_id"]}, {"$set": {"parser_rev": PARSER_REV}}))
+                continue
             if o.get("created_at") and ts <= o["created_at"]:
                 continue
             if (o.get("status") == OrderStatus.ACTIVE.value and o.get("created_at")
                     and ts - o["created_at"] < min_gap):
                 continue  # refreshed recently enough: the post time moves on a later repost
+            refreshed += 1
             ops.append(UpdateOne({"_id": o["_id"]}, {"$set": {
                 "created_at": ts, "updated_at": now, "last_seen_at": now,
                 "expires_at": lifecycle.expires_at(o.get("order_type") or "sell", ts),
                 "status": OrderStatus.ACTIVE.value}}))
     if ops:
         await Order.get_motor_collection().bulk_write(ops, ordered=False)
-    return len(ops), sorted(reparse.values(), key=lambda m: m["ts"])
+    return refreshed, sorted(reparse.values(), key=lambda m: m["ts"])
 
 
 # --------------------------------------------------------------------------- #
