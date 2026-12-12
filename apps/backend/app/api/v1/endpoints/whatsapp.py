@@ -30,6 +30,9 @@ from app.services.price_sanity import PriceRow, find_price_outliers, to_usd
 logger = logging.getLogger(__name__)
 
 FILES_TTL_MINUTES = 30
+# A repost of an unchanged line stores a new extracted listing only when the stored one is this old
+# (retention is 7 days, pipeline.EXTRACTED_LISTING_DAYS). Before: every hourly repost wrote one.
+LISTING_REFRESH = timedelta(days=3)
 
 
 async def cleanup_expired_whatsapp_files() -> None:
@@ -1060,10 +1063,12 @@ async def import_order_rows(
             if existing_order is not None:
                 if existing_order.created_at and posted < existing_order.created_at:
                     # An older export processed late must not overwrite a newer post.
+                    listing_docs.pop()
                     skipped_duplicates += 1
                     continue
                 if touched_this_import.get(id(existing_order)) == (dup_phone, posted) and lk and \
                         _is_line(existing_order, lk):
+                    listing_docs.pop()
                     skipped_duplicates += 1  # the same line again in another group of the same message
                     continue
                 touched_this_import[id(existing_order)] = (dup_phone, posted)
@@ -1075,6 +1080,7 @@ async def import_order_rows(
                     idx = pending_row_index.get(id(existing_order))
                     if idx is not None:
                         order_source_rows[idx] = row
+                    listing_docs.pop()  # this import already stored a listing for the line
                     skipped_duplicates += 1
                     continue
                 price_changed = bool(price) and (
@@ -1082,6 +1088,7 @@ async def import_order_rows(
                     or (currency or "").upper() != (existing_order.currency or "").upper()
                 )
                 if price_changed:
+                    existing_order.listing_at = posted  # this row's listing is stored
                     # Applied after the cross-record price check; an outlier keeps the old offer.
                     price_updates.append((existing_order, {
                         "price": price, "currency": currency, "usd_price": usd_price,
@@ -1089,7 +1096,13 @@ async def import_order_rows(
                     }, row))
                     continue
                 # Same offer reposted: not new, no alert (spec §1.11). Overwrite it with this reading
-                # and bring an expired offer back.
+                # and bring an expired offer back. Its listing is already stored: dealers repost whole
+                # price lists every hour (12x the same line a day), so a new listing only comes
+                # once the stored one is LISTING_REFRESH_DAYS old (keeps it inside the retention).
+                if existing_order.listing_at and posted - existing_order.listing_at < LISTING_REFRESH:
+                    listing_docs.pop()
+                else:
+                    existing_order.listing_at = posted
                 _apply_reading(existing_order, reading_now, order_type.value, now)
                 if existing_order.status != OrderStatus.HELD:  # a held offer waits for its decision
                     existing_order.status = OrderStatus.ACTIVE
@@ -1137,6 +1150,7 @@ async def import_order_rows(
                 description=ws_code if ws_code != order_reference else None,
                 status=OrderStatus.ACTIVE,
                 created_at=message_timestamp or now,
+                listing_at=message_timestamp or now,
                 first_seen_at=now,
                 last_seen_at=now,
                 expires_at=lifecycle.expires_at(order_type.value, message_timestamp or now),

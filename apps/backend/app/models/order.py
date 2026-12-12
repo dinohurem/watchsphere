@@ -143,6 +143,9 @@ class Order(Document):
     # last_seen_at and never triggers a push (spec §1.11).
     first_seen_at: Optional[datetime] = None
     last_seen_at: Optional[datetime] = None
+    # Post time of the message whose extracted listing was last stored for this offer. Not created_at:
+    # that moves with every repost, so an hourly reposter would never get a fresh listing.
+    listing_at: Optional[datetime] = None
     # Admin price check: listing stays in the app but is ignored for medians.
     excluded_from_median: bool = False
     # An admin looked at the price and said it is right: never flagged as suspicious again.
