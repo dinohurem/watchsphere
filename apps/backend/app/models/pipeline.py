@@ -128,6 +128,15 @@ class PipelineItem(Document):
         indexes = [
             [("kind", 1), ("status", 1), ("created_at", -1)],
             [("kind", 1), ("text_key", 1)],
+            # Atlas "Query Targeting" alerts (Dec 2026): these read 100k-700k items to return a few.
+            # Retention of pending items by last post ($or with the created_at index above).
+            [("kind", 1), ("status", 1), ("last_seen_at", 1)],
+            # Distinct values of the pending items (summary counts, Unsure/AI tab filters): index only.
+            [("kind", 1), ("status", 1), ("text_key", 1)],
+            [("kind", 1), ("status", 1), ("group_name", 1)],
+            [("kind", 1), ("status", 1), ("guessed_reference", 1)],
+            # The daily duplicate clean-up lists the groups, then works one group at a time.
+            "group_name",
             "guessed_reference",
             "order_id",
             IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0),
