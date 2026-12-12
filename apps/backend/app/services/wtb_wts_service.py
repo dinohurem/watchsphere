@@ -4506,8 +4506,23 @@ def _own_line_wins(row: dict, scope: str, ctx: dict, watch: Optional[dict]) -> N
     # header ("ROLEX NEW / 116505 Black 2023 $410k" stays new)
     worded = _YEARISH_RE.sub(" ", own)
     own_cond = extract_condition_from_line(worded, None, mode, ctx["ref_year"])
-    if own_cond:
+    if own_cond and not _same_watch_condition_line(scope, own, ctx.get("sender_country")):
         row["Zustand"] = own_cond
+
+
+def _same_watch_condition_line(scope: str, own: str, sender_country: Optional[str]) -> bool:
+    """Another line of the scope states a condition and belongs to the SAME watch (no price, no reference of its
+    own): "<ref> (New) / Price ... / Condition: Like New" - the dealer's condition line, which the own line must not
+    overrule. A line with its own price or reference is another watch and does not count."""
+    for ln in scope.split("\n"):
+        if ln is own or not ln.strip() or ln.strip() == own.strip():
+            continue
+        if not _wts_word_condition(ln):
+            continue
+        if _extract_price_from_line_basic(ln, sender_country)[0] or _reference_tokens(ln):
+            continue
+        return True
+    return False
 
 
 def _own_price_scope(scope: str, watch: Optional[dict], sender_country: Optional[str]) -> str:

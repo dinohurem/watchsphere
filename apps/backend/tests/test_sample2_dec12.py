@@ -118,3 +118,14 @@ def test_pipeline_status_queries_have_indexes():
 @pytest.mark.parametrize("model", [WtbWtsRun, WhatsAppImport])
 def test_expired_file_cleanup_has_an_index(model):
     assert [("files_expire_at", 1)] in _declared(model)
+
+
+def test_a_condition_line_of_the_same_watch_is_not_overruled():
+    # "Condition: Like New" has no price and no reference: it is this watch's condition line
+    row = _row("Rolex 126610LN (New box, 2024)\nPrice EUR 9800\nCondition: Like New", "126610LN")
+    assert row["Zustand"] == "Used"
+
+
+def test_a_condition_of_another_watch_line_is_overruled():
+    row = _row("Used RM11-03 grey 2019 210k usdt\nNew 5212A white N12 HKD 300000", "5212A")
+    assert (row["Zustand"], row["Monat/Jahr"]) == ("Unworn", "12/26")
