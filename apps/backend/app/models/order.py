@@ -1,4 +1,5 @@
 from beanie import Document
+from pymongo import ASCENDING, IndexModel
 from pydantic import Field, model_validator
 from datetime import datetime
 from enum import Enum
@@ -208,6 +209,11 @@ class Order(Document):
             [("first_seen_at", -1)],
             # Hourly expiry: live offers past their expiry date (was every live offer, 220k).
             [("status", 1), ("expires_at", 1)],
+            # Storage clean-up (every 6 h): is a photo still used by an offer? Was a full scan of every order.
+            IndexModel([("source_image", ASCENDING)], name="source_image_str",
+                       partialFilterExpression={"source_image": {"$type": "string"}}),
+            # Market brand tabs: active offers per brand, answered from the index alone (was 231k offers read).
+            [("status", 1), ("brand", 1)],
         ]
 
     class Config:
