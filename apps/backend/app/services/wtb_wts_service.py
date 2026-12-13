@@ -3647,7 +3647,11 @@ def find_references(line: str, watch_index: dict) -> list[str]:
             refs.append(tok)
     for m in _REF_TOKEN_RE.finditer(masked):
         if m.start() > 0 and (masked[m.start() - 1].isalnum() or masked[m.start() - 1] in '/-.'):
-            continue
+            before = masked[:m.start()]
+            # a list bullet ('-5212A', '--5212A') or a list number glued to the reference ('10.26331ST.OO...')
+            # is no part of the reference (Dec 13: a bulleted and a numbered reference went unread)
+            if not (re.search(r'(?:^|\s)-{1,3}$', before) or re.fullmatch(r'\W*\d{1,2}\.', before)):
+                continue
         tok = m.group(0).rstrip('.-/')
         if not tok or len(re.sub(r'\D', '', tok)) < 3:
             continue
@@ -3656,7 +3660,10 @@ def find_references(line: str, watch_index: dict) -> list[str]:
         if _is_non_ref_token(tok, masked[m.end():]):
             continue
         if not _token_is_known_ref(tok, watch_index):
-            continue
+            glued = re.match(r'\d{1,2}\.(?=\d{4,}[A-Za-z])', tok) if m.start() == len(masked) - len(masked.lstrip()) else None
+            if not (glued and _token_is_known_ref(tok[glued.end():], watch_index)):
+                continue
+            tok = tok[glued.end():]      # '10.26331ST.OO.1220ST.01': list number 10, then the reference
         if tok.lower() not in [r.lower() for r in refs]:
             refs.append(tok)
     if len(refs) > 1:
@@ -3928,24 +3935,32 @@ def own_listing_lines(text: str, watch_index: dict) -> str:
     def _foreign_pair(i: int) -> bool:
         # reference on one line, price on the line below ('116334 Silver Index Oys 2014' / '$62,500 PVC'): a
         # priced line whose line above is an unpriced, unknown reference number belongs to that other watch
-        if i == 0 or (i - 1) in priced or i - 1 in ref_idx or detect_brand_header(lines[i - 1]):
-            return False
-        above = _WRITTEN_YEAR_RE.sub(" ", lines[i - 1])
-        masked = _mask_prices_and_dates(_normalize_hyphens(_clean_text(above)))
-        return bool(_BARE_REF_NUMBER_RE.search(masked)) and not _line_priced(masked)
+        # The unknown reference may sit two lines up, a condition/year line between ('2  999999 Green' / 'USED
+        # 2010' / 'HKD 50,000'): Dec 13, a numbered table gave its price and year to the next, known watch.
+        for j in range(i - 1, max(i - 3, -1), -1):
+            if j in priced or j in ref_idx or detect_brand_header(lines[j]):
+                return False
+            above = _WRITTEN_YEAR_RE.sub(" ", lines[j])
+            masked = _mask_prices_and_dates(_normalize_hyphens(_clean_text(above)))
+            if _BARE_REF_NUMBER_RE.search(masked) and not _line_priced(masked):
+                return True
+        return False
 
     def _named_watch_above(i: int) -> bool:
         # 'JLC Used Atmos du Millenaire Marqueterie 500k usdt': a priced line above the known watch that names a
         # watch of its own in words (no reference the catalogue knows) is that other watch's line
-        if i >= start or find_references(lines[i], watch_index):
+        # Below the known watch too, once its own line holds its price ('RM011 New HKD 2m' / 'Some Maker Grand
+        # Sport Split Seconds 2019 like new USDT 200k': Dec 13, that year became the RM's year).
+        if (start <= i <= end) or (i > end and r not in priced) or find_references(lines[i], watch_index):
             return False
         words = [w for w in re.findall(r"[A-Za-z]{3,}", _clean_text(lines[i])) if w.lower() not in _NOT_A_NAME_WORD]
         return len(words) >= 4
 
     def _bare_ref_line(i: int) -> bool:
         # 'Bvlgari 101910': a name and one bare reference number, no currency or k/m - an unknown watch's
-        # reference line (its price is the line below), not a price
-        l = lines[i]
+        # reference line (its price is the line below), not a price. A table's row number ('3<tab>999999 Green',
+        # '3. 999999 Green') is no second number.
+        l = re.sub(r"^\s*\d{1,2}(?:[.)]\s+|\t)", "", lines[i])
         if find_references(l, watch_index) or _AMOUNT_WITH_CURRENCY_RE.search(l) or re.search(r"[%$€£]|\d\s?[km]\b", l, re.I):
             return False
         nums = re.findall(r"(?<![\w.])\d[\d.,]*", _clean_text(l))

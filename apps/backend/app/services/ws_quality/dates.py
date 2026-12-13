@@ -125,9 +125,20 @@ def _written_year(low: str) -> Optional[int]:
     return None
 
 
+# an arrival date ("🛬11/12", "✈️ 3/1", "arrive 11/12", "ETA 20.12") is the day the watch lands, never its
+# card date: "11/12" there is 11 December, not November 2012
+_ARRIVAL_DATE_RE = re.compile(
+    r"(?:\U0001F6EC|\u2708\ufe0f?|(?<![a-z])(?:arriv\w*|eta|landing|landed)(?![a-z]))\s*[:\-]?\s*"
+    r"(?:on\s+)?\d{1,2}\s*[/.\-]\s*\d{1,2}(?![\d/.\-])", re.I)
+
+
+def strip_arrival_dates(text: str) -> str:
+    return _ARRIVAL_DATE_RE.sub(" ", text or "")
+
+
 def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
     """Year and month of a line (prices already masked by the caller)."""
-    low = _UNTIL_DATE_RE.sub(" ", (text or "").lower())
+    low = _UNTIL_DATE_RE.sub(" ", strip_arrival_dates(text).lower())
     # a full date the dealer calls "date" is the card date: read it as month/year (not dropped as a post date)
     low = _LABELLED_DATE_RE.sub(lambda m: f" {int(m.group(1))}/{m.group(2)} ", low)
     low = _FULL_DATE_RE.sub(" ", low)       # a post date ("02/12/2026", "02/ 12 / 2026") is no card date

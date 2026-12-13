@@ -27,7 +27,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from app.services.ws_quality.dates import expand_year
+from app.services.ws_quality.dates import expand_year, strip_arrival_dates
 from app.services.ws_quality.discount import find_discount
 from app.services import offer_dedupe
 from app.services import offer_lifecycle as lifecycle
@@ -149,7 +149,9 @@ def percents_in(line: str) -> list[float]:
 
 
 def written_years(line: str) -> set[int]:
-    """Explicit years in the line, in every notation the dealers use (2026New, 22y, N8/26, 11/2020)."""
+    """Explicit years in the line, in every notation the dealers use (2026New, 22y, N8/26, 11/2020). An
+    arrival date ("🛬11/12") is a day, no year."""
+    line = strip_arrival_dates(line)
     years: set[int] = set()
     for m in _YEAR4.finditer(line or ""):
         years.add(int(next(g for g in m.groups() if g)))
@@ -657,6 +659,7 @@ _MONTH_DASH_YEAR = re.compile(r"(?<![\d/.,-])(1[0-2]|0?[1-9])\s*-\s*(?:19|20)\d{
 
 def written_months(text: str) -> set[int]:
     """Explicit months in the text: N8, W11, N8/26, 11/2020, 2026/11, 2025.7, Sep-25."""
+    text = strip_arrival_dates(text)
     out: set[int] = set()
     for m in _NMONTH_LIST.finditer(text or ""):
         out.add(int(m.group(1)))
