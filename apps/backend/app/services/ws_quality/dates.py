@@ -49,7 +49,8 @@ _MONTH_NAME_RE = re.compile(r"(?<![a-z])(" + _MONTH_NAME + r")[\s.\-/]*(" + _YEA
 # (not the tail of a day/month/year written with spaces: "02/ 12 / 2026" is a post date, not 12/2026)
 _MM_YYYY_RE = re.compile(r"(?<![0-9a-z/.\-])(?<![0-9][/.\-]\s)(0?[1-9]|1[0-2])\s?[/.\-]\s?(" + _YEAR4 + r")(?![0-9])")
 # 12/25y, 06/23y, 09/25 (2-digit year; "y" suffix makes it certain)
-_MM_YY_RE = re.compile(r"(?<![0-9a-z/.\-])(?<![0-9][/.\-]\s)(0?[1-9]|1[0-2])\s?/\s?(\d{2})(?:y|yr|year|new|nos|used|fs|fullset)?(?![0-9a-z])")
+# not a size: "strap for wrist 17,5/19 cm" (Dec 14: such a size was read as a month and year)
+_MM_YY_RE = re.compile(r"(?<![0-9a-z/.,\-])(?<![0-9][/.\-]\s)(0?[1-9]|1[0-2])\s?/\s?(\d{2})(?:y|yr|year|new|nos|used|fs|fullset)?(?![0-9a-z])(?!\s?(?:cm|mm|inch))")
 # 09-26, 07-26 (hyphen: only a plausible card year, so that "5-10" or "12-14" stay what they are)
 _MM_YY_DASH_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])-(2[2-7])(?:y|yr|year|new|nos|used|fs)?(?![0-9a-z\-])")
 # written years: 2013used, 2021New, 50TH2022, 2022yaer, 2021yr, 2026Y. Not the digits of a TAG Heuer
@@ -136,11 +137,16 @@ def strip_arrival_dates(text: str) -> str:
     return _ARRIVAL_DATE_RE.sub(" ", text or "")
 
 
+_COND_SLASH_YY_RE = re.compile(r"(?<![a-z])(new|nos|unworn)\s*/\s*(2\d)(?![0-9a-z/.,])")
+
+
 def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
     """Year and month of a line (prices already masked by the caller)."""
     low = _UNTIL_DATE_RE.sub(" ", strip_arrival_dates(text).lower())
     # a full date the dealer calls "date" is the card date: read it as month/year (not dropped as a post date)
     low = _LABELLED_DATE_RE.sub(lambda m: f" {int(m.group(1))}/{m.group(2)} ", low)
+    # "New/26", "NOS/25": the condition and the two-digit year of the card
+    low = _COND_SLASH_YY_RE.sub(lambda m: f"{m.group(1)} 20{m.group(2)} ", low)
     low = _FULL_DATE_RE.sub(" ", low)       # a post date ("02/12/2026", "02/ 12 / 2026") is no card date
     month: Optional[int] = None
     kind: Optional[str] = None
