@@ -1382,8 +1382,8 @@ def _disambiguate_matches(matches: list[dict], line_tokens: list[str]) -> list[d
     stripped_tokens = _strip_metal_tokens(line_tokens)
     for i, token in enumerate(stripped_tokens):
         t = _fold(token).strip('.,;:!()[]')
-        if not t:
-            continue
+        if not re.search(r'[a-z0-9]', t):
+            continue  # a lone '-' / '/' / '|' is punctuation: it "matched" the hyphen of a 'Pink Bag-dia' dial
         if t == 'full' and i + 1 < len(stripped_tokens) and _fold(stripped_tokens[i + 1]).startswith(('dia', 'drill', 'pave')):
             resolved_tokens.append([t])  # "RM010RG Full diamond": the setting, not "full set"
             continue

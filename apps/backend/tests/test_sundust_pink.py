@@ -54,3 +54,8 @@ def test_a_list_line_with_pink_goes_to_review():
                                              group_name="Test group", jsonl_content=CATALOG))["rows"]
     got = sorted((b, r.get("WS-Code") or "") for b, rows in out.items() for r in rows)
     assert got == [("matched", "999505 Black"), ("needs_review", "")]
+
+
+@pytest.mark.parametrize("tokens", [["pink", "2020", "used", "-", "hkd"], ["pink", "/", "used", "|"]])
+def test_punctuation_is_no_descriptor(index, tokens):
+    assert _by_ref(index, "999505", tokens) == (["999505 Sundust", "999505A Sundust"], True)
