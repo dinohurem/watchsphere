@@ -1400,7 +1400,9 @@ def _disambiguate_matches(matches: list[dict], line_tokens: list[str]) -> list[d
                  'hkd', 'usd', 'usdt', 'eur', 'gbp', 'chf', 'both', 'tag', 'sticker',
                  'brand', 'sell', 'buy'):
             continue
-        resolved_tokens.append(_resolve_descriptor(t))
+        # A Sundust dial is pink: "116505 pink" fits the plain Sundust as well as the "Pink Bag-dia" one,
+        # so the word alone leaves the variant open (review) instead of picking the dial that spells "pink".
+        resolved_tokens.append(_resolve_descriptor(t) + (["sundust"] if t == "pink" else []))
 
     # Build a single string of all remaining tokens (resolved) for multi-word matching
     all_resolved = []
@@ -2157,6 +2159,8 @@ def _has_descriptor_conflict(candidate: dict, line_tokens: Optional[list[str]]) 
         canonical = WATCH_DESCRIPTOR_ALIASES.get(word)
         if canonical:
             expanded.append(canonical.lower())
+        if word == "sundust":
+            expanded.append("pink")  # a Sundust dial is pink
     haystack = haystack + " " + " ".join(expanded)
 
     stripped_toks = _strip_metal_tokens(line_tokens)
