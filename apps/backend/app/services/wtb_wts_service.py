@@ -756,11 +756,19 @@ def detect_brand_from_content(content: str) -> Optional[str]:
 _OMEGA_UNDOTTED_RE = re.compile(r"(?<![\d.+])([1-5]\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{3})(?![\d.])")
 
 
+# only the glued forms: a free-standing "vixi" is in the catalogue aliases already ("<reference> vixi <colour> jub")
+_VIXI_RE = re.compile(r"(?<=\d)vixi(jub|oys)?(?![a-z])|(?<![a-z])vixi(jub|oys)(?![a-z])", re.I)
+_BAGUETTE_TYPO_RE = re.compile(r"(?<![a-z])(?:baquette|bagette|baggette|baguete)(?![a-z])", re.I)
+
+
 def _clean_message(content: str) -> str:
     """Line-wise ws_quality.normalize.clean: invisible characters, hyphen look-alikes, full-width forms,
     apostrophe/space thousands separators (1'480'000), '11.300,-' and '74,500/-' endings; Omega
     references written without dots get their dots back."""
     text = "\n".join(_ws_clean(line) for line in content.split("\n"))
+    text = _BAGUETTE_TYPO_RE.sub("baguette", text)   # "baquette": the catalogue aliases spell it "baguette"
+    # "<reference>vixi", "vixijub": the catalogue spells the VI/IX dial "VIIX"
+    text = _VIXI_RE.sub(lambda m: "viix" + (" " + (m.group(1) or m.group(2)) if (m.group(1) or m.group(2)) else ""), text)
     return _OMEGA_UNDOTTED_RE.sub(lambda m: ".".join(m.groups()), text)
 
 
@@ -3385,7 +3393,9 @@ _N_DATE = re.compile(r"(?<![A-Za-z0-9])N\s?(?:0?[1-9]|1[0-2])(?:\s?[/.\-]\s?(?:2
 # Unworn and Used prices and only count for "all".
 _WTS_USED_RE = re.compile(
     r"(?<![a-z])(?:like\s*new|as\s*new|used|pre[\s-]?owned|polished|scratch\w*|worn)(?![a-z])"
-    r"|(?<![\d.,])9\d\s*%(?!\s*(?:off|deposit|discount))|二手"
+    # "2010 fresh service", "just serviced": a serviced watch has been worn ("fresh" here is the service, not the watch)
+    r"|(?<![a-z])(?:fresh(?:ly)?|just|recently|full(?:y)?)\s*servic(?:e|ed)(?![a-z])"
+    r"|(?<![\d.,])9\d\s*%(?!\s*(?:off|deposit|discount|stickers?|plastics?|protective))|二手"
     # "- Mint 04/2016", "mint condition": a used grade. Not "mint green" / "mint jub" (a dial colour).
     r"|(?:(?<=-\s)|(?<=-)|(?<=–\s))mint(?![a-z])(?!\s*(?:green|dial|jub|oys))|(?<![a-z])mint\s*cond\w*"
 )
@@ -3713,6 +3723,19 @@ def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -
     currencies for one watch) stay ONE listing."""
     segs: list[tuple[int, str]] = []
     foreign = {i for i, f in enumerate(_foreign_flags(lines, watch_index)) if f}
+    # a watch named in words right below the known watch's priced line, its price on the next line
+    # ('XYZ 45mm steel tourbillon' / '$1,010,000 hkd Used 2019'): that price is the other watch's, not a second offer
+    first_priced_ref = next((i for i in sorted(ref_lines) if _line_has_price(lines[i])), None)
+    if first_priced_ref is not None:
+        for i in range(first_priced_ref + 2, len(lines)):
+            above = lines[i - 1]
+            if (i in ref_lines or (i - 1) in ref_lines or not _line_has_price(lines[i]) or _line_has_price(above)
+                    or find_references(above, watch_index)
+                    or (detect_brand_header(above) and not re.search(r"\d", above))):  # a brand name with a size or model number is no header
+                continue
+            words = [w for w in re.findall(r"[A-Za-z]{3,}", _clean_text(above)) if w.lower() not in _NOT_A_NAME_WORD]
+            if len(words) >= 2 and re.search(r"\d|[A-Z]{2,}", above):
+                foreign.update((i - 1, i))
     for i, line in enumerate(lines):
         if not _line_has_price(line) or i in foreign:
             continue
@@ -3815,6 +3838,23 @@ _AMOUNT_WITH_CURRENCY_RE = re.compile(
     r"(?![ \t]*[:=]?[ \t]*\d[\d.,]*(?:[ \t]?[km])?(?![\d.,a-z]))", re.I)
 
 
+_CAPS_CODE_RE = re.compile(r"(?<![\w])[A-Z]{2,}\d{2,}[A-Z]{2,}[A-Z0-9\-]*(?![\w])")
+_LEADING_BARE_REF_RE = re.compile(r"^[\W_]*(\d{5,8})(?=\s)")
+
+
+def _bare_ref_name_line(line: str, watch_index: dict) -> bool:
+    """'999999 green floral jub': one bare reference number and words, no price, no date - an unknown watch's
+    reference line whose price and date come on the line(s) below."""
+    if not line.strip() or detect_brand_header(line) or find_references(line, watch_index) or _line_priced(line):
+        return False
+    if extract_year_from_line(line) or extract_month_year_from_text(line):
+        return False
+    text = _clean_text(line)
+    nums = re.findall(r"(?<![\w.])\d[\d.,]*", text)
+    return (len(nums) == 1 and bool(re.fullmatch(r"\d{5,8}", nums[0]))
+            and bool(re.search(r"[A-Za-z]{3,}", text)))
+
+
 _DIAL_CODE_REF_RE = re.compile(r"(?<![\w.,$/\-])\d{5,6}[A-Za-z]{0,4}-\d{4}(?![\w\-])")
 
 
@@ -3825,6 +3865,16 @@ def _has_foreign_ref_token(line: str) -> bool:
     line = _WRITTEN_YEAR_RE.sub(" ", line)       # '2025year', '22years', '18y' are years, not references
     if _has_reflike_token(line) or _RM_TOKEN_RE.search(_normalize_hyphens(_clean_text(line))):
         return True
+    # 'Some Maker ABCDEF03GHIJK-A': a model code in capitals with digits inside (fewer digits than _REFLIKE_RE wants)
+    if _CAPS_CODE_RE.search(_clean_text(line)):
+        return True
+    # '999999 green jub n10 123100', '999999 NOS N7 101000 -20%': a bare number leads the line and the rest of
+    # the line is a complete price - the leading number is that watch's reference, not a second price
+    lead = _LEADING_BARE_REF_RE.match(_clean_text(line))
+    if lead and _BARE_REF_NUMBER_RE.match(lead.group(1)):
+        rest = _clean_text(line)[lead.end():]
+        if re.search(r"[A-Za-z]", rest) and _line_priced(rest) and re.search(r"\d{4,}|\d\s?[km]\b", rest, re.I):
+            return True
     # Rolex style reference + dial code, '128348-0037', '279384-0017': a reference the catalogue does not know
     # by this spelling (a line the catalogue knows exactly is never asked here)
     if _DIAL_CODE_REF_RE.search(_normalize_hyphens(_clean_text(line))):
@@ -3864,7 +3914,7 @@ def _foreign_flags(lines: list[str], watch_index: dict) -> list[bool]:
     run: set[int] = set()
     for i, l in enumerate(lines):
         if (i not in run and l.strip() and not detect_brand_header(l) and not find_references(l, watch_index)
-                and _has_foreign_ref_token(l) and not continues(l)):
+                and (_has_foreign_ref_token(l) or _bare_ref_name_line(l, watch_index)) and not continues(l)):
             for j in range(i + 1, min(i + 3, len(lines) - 1) + 1):
                 lj = lines[j]
                 if (not lj.strip() or detect_brand_header(lj) or find_references(lj, watch_index)
@@ -3879,7 +3929,8 @@ def _foreign_flags(lines: list[str], watch_index: dict) -> list[bool]:
             foreign = True
         # the unknown watch's own line may carry no price or year: they come on the line below it
         if (not foreign and not detect_brand_header(l) and not find_references(l, watch_index)
-                and _has_foreign_ref_token(l) and i + 1 < len(lines) and continues(lines[i + 1])):
+                and (_has_foreign_ref_token(l) or _bare_ref_name_line(l, watch_index))
+                and i + 1 < len(lines) and continues(lines[i + 1])):
             foreign = True
         flags.append(foreign)
     return flags
@@ -3966,8 +4017,36 @@ def own_listing_lines(text: str, watch_index: dict) -> str:
         nums = re.findall(r"(?<![\w.])\d[\d.,]*", _clean_text(l))
         return len(nums) == 1 and bool(_BARE_REF_NUMBER_RE.search(l)) and bool(re.search(r"[A-Za-z]{3,}", l))
 
+    def _named_watch_line_above(i: int) -> bool:
+        # 'XYZ 45mm steel tourbillon' / '$1,010,000 hkd Used 2019' below the known watch's own priced line: a watch
+        # named in words (no reference the catalogue knows), its price on the next line (Dec 14 weekly check)
+        if r not in priced or i <= end or i - 1 in priced or i - 1 == r:
+            return False
+        above = lines[i - 1]
+        if find_references(above, watch_index) or detect_brand_header(above):
+            return False
+        words = [w for w in re.findall(r"[A-Za-z]{3,}", _clean_text(above)) if w.lower() not in _NOT_A_NAME_WORD]
+        return len(words) >= 2 and bool(re.search(r"\d|[A-Z]{2,}", above))
+
+    def _complete_other_listing(i: int) -> bool:
+        # The known watch's own line holds its price, and this line is a whole listing of its own: a price, a
+        # date or condition, and a name or model token ('New XY-01 N3/2026 Usdt:810,000' above 'Used RM011 ...
+        # usdt:210000': Dec 14, the RM got the other line's month and year). A bare '2019y Used Usdt 30100' has
+        # no name: it is a continuation line, not another watch.
+        if r not in priced or start <= i <= end:
+            return False
+        l = lines[i]
+        if not _line_has_price(l):      # '( BRAND NEW ) (40MM)' is a header, its 40 no price
+            return False
+        if not (extract_year_from_line(l) or extract_month_year_from_text(l) or _CONDITION_WORD_RE.search(l)):
+            return False
+        rest = _mask_prices_and_dates(_normalize_hyphens(_clean_text(_WRITTEN_YEAR_RE.sub(" ", l))))
+        rest = _CONDITION_WORD_RE.sub(" ", rest)
+        return any(t.lower() not in _NOT_A_NAME_WORD and not re.fullmatch(r"\d{2}\s?mm", t, re.I)
+                   for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]+", rest))
+
     if not any(_has_foreign_ref_token(lines[i]) or _foreign_pair(i) or _named_watch_above(i) or _bare_ref_line(i)
-               for i in others):
+               or _complete_other_listing(i) or _named_watch_line_above(i) for i in others):
         return text
     return "\n".join(lines[start:end + 1])
 
@@ -4121,6 +4200,7 @@ def drop_date_header_lines(text: str) -> str:
     return "\n".join(kept) if kept and len(kept) < len(lines) else text
 
 
+_CONDITION_WORD_RE = re.compile(r"(?<![a-z])(?:new|used|unworn|nos|mint|like\s*new|pre-?owned|brand\s*new)(?![a-z])", re.I)
 _NOT_A_NAME_WORD = {
     "hkd", "usdt", "usd", "eur", "aed", "chf", "sgd", "gbp", "new", "used", "like", "full", "set", "box", "card",
     "year", "only", "watch", "naked", "nos", "papers", "paper", "brand", "unworn", "mint", "sealed", "stock",
@@ -4362,7 +4442,8 @@ def _read_line_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> Dat
         # "hkd 2024new": a year glued to a word; "2022 HKD $1,930,000": a year, then the price
         if re.search(r"(?<![\d.,])20[0-2]\d$", g) and re.match(r"[a-z]", after, re.I):
             return g
-        if re.fullmatch(r"20[0-2]\d[ \t]*[a-z]{3,4}", g, re.I) and re.match(r"[ \t]*[$€£]?[ \t]*\d", after):
+        # "2026 usd=$$510K": the label declares the currency of the amount behind it
+        if re.fullmatch(r"20[0-2]\d[ \t]*[a-z]{3,4}", g, re.I) and re.match(r"[ \t]*[:=]?[ \t]*[$€£]*[ \t]*\d", after):
             return g
         # "Black Leather 2020, HKD Good Condition 263000": a year, then a currency label without an amount
         yc = re.fullmatch(r"((?:19[6-9]|20[0-2])\d),[ \t]*[a-z]{3,4}", g, re.I)

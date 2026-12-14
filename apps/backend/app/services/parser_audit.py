@@ -76,7 +76,7 @@ _YEAR2_Y = re.compile(r"(?<![\d.,])(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS
 _YEAR_DOT_MONTH = re.compile(r"(?<![\d.,])((?:19|20)\d{2})\.(1[0-2]|0?[1-9])(?!\d)(?!\s*[kKmM](?![a-zA-Z]))")
 # "Sep-25", "Aug 2025"
 _MONTH_NAME_YEAR = re.compile(
-    r"(?<![A-Za-z])(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\s.\-/]*(\d{4}|\d{2})(?!\d)", re.I)
+    r"(?<![A-Za-z])(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\s.\-/]*(\d{4}|\d{2})(?!\d)(?!st|nd|rd|th)", re.I)
 # The offer's year anywhere in the line, also glued to words or dates ("Used2019", "y2025", "n2025",
 # "03.2025", "2025.7", ",2025 new"), but not a thousands group ("1,2025,000"), a price ("2025k") or the
 # digits of a TAG Heuer reference ("CAZ2012.BA0876"). Only used to accept the parser's year, never to
@@ -186,7 +186,7 @@ def has_n_month(line: str) -> bool:
 
 _REF_TOKEN = re.compile(r"^[A-Za-z]{0,3}\d{3,6}[A-Za-z]{0,6}(?:[-/.][A-Za-z0-9]+)*$")
 _NOT_REF = re.compile(
-    r"^(?:(?:19|20)\d{2}[A-Za-z]{0,4}|\d{2}[yY]|[nNwW]\d{1,2}(?:/\d{2,4})?|\d{1,2}/\d{2,4}"
+    r"^(?:(?:19|20)\d{2}[A-Za-z]{0,4}|(?i:new|used|unworn|mint|card|year|yr|fs)(?:19|20)\d{2}[yY]?|\d{2}[yY]|[nNwW]\d{1,2}(?:/\d{2,4})?|\d{1,2}/\d{2,4}"
     # "2025.08y", "2025-08", "08.2025": a year and its month, never a reference
     r"|(?:19|20)\d{2}[./-][nNwW]?\d{1,2}[yY]?|\d{1,2}[./-](?:19|20)\d{2}[yY]?)$")
 
@@ -796,8 +796,8 @@ def magnitude_error(price: float, text: str) -> Optional[tuple[float, float]]:
 
 
 _CURRENCY_FAMILIES = (
-    ("HKD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:hkd|hk\$)|港币|港幣", re.I)),
-    ("USD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:usdt?|us\$|u\$d|u\.s\.d)(?![a-z])|(?<![A-Za-z0-9\-/.])\d[\d,.]*[kKmM]?\s?u(?![A-Za-z0-9/-])|美金|美元", re.I)),
+    ("HKD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:hkd|hk\$)|(?<=\d)\s?hk(?![a-z$])|港币|港幣", re.I)),
+    ("USD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:usdt?|us\$|u\$d|u\.s\.d)(?![a-z])|(?<![A-Za-z0-9\-/.])\d[\d,.]*[kKmM]?\s?u(?![A-Za-z0-9/-])|(?<=/)\d[\d,.]{3,}[kKmM]?\s?u(?![A-Za-z0-9/-])|美金|美元", re.I)),
     ("EUR", re.compile(r"(?<![a-z])euros?(?![a-z])|(?<![a-z])eur(?![a-z])|€", re.I)),
     ("AED", re.compile(r"(?<![a-z])aed(?![a-z])", re.I)),
     ("CHF", re.compile(r"(?<![a-z])chf(?![a-z])", re.I)),

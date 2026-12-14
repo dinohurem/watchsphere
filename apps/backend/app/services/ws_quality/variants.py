@@ -17,7 +17,7 @@ SYN={
   'palm':['palm'],'fluted':['fluted'],'malachite':['malachite'],'eisenkiesel':['eisenkiesel'],'aventurine':['aventurine'],'tiger':['tiger','tigereye'],'rainbow':['rainbow','rbow'],
   'paulnewman':['pn','paulnewman'],'giraffe':['giraffe'],'leopard':['leopard'],'turkis':['turkis'],'burgundy':['burgundy','bordeaux'],'khaki':['khaki'],'teal':['teal']},
  'bracelet':{'jub':['jub','jubi','jubilee','jubile','jubilé'],'oys':['oys','oyster','oysterbracelet'],'president':['president','pres'],'leather':['leather','strap'],'rubber':['rubber','oysterflex','flex'],'fullgold':['fullgold']},
- 'index':{'rom':['rom','roman','roma','romans'],'ind':['ind','index','stick','sticks','baton'],'dia':['diamond','diamonds','dia','diam','g'],'vi':['vi','viix','vix','vxi','ix'],'motif':['motif','fluted','jubileemotif'],'arab':['arabic','arab','arabics'],'a':['a','baguette','bag'],'ng':['ng']},
+ 'index':{'rom':['rom','roman','roma','romans'],'ind':['ind','index','stick','sticks','baton'],'dia':['diamond','diamonds','dia','diam','g'],'vi':['vi','viix','vix','vxi','ix'],'motif':['motif','fluted','jubileemotif'],'arab':['arabic','arab','arabics'],'a':['a','baguette','baguettes','bag','baquette','bagette'],'ng':['ng']},
 }
 CANON={}
 for cls,d in SYN.items():

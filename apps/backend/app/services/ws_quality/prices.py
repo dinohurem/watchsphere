@@ -35,7 +35,7 @@ _CUR_PLAIN = "|".join(p for _, p in _CUR_WORDS)
 _PRE = _CUR_ALT.replace("?P<c", "?P<p")
 _POST = _CUR_ALT.replace("?P<c", "?P<s")
 _PRICE_RE = re.compile(
-    rf"(?:(?<![A-Za-z])(?P<pre>{_PRE}|\$)\$?\s*(?:[:=\-]|//)?\s*|(?<![A-Za-z0-9])(?<!\d[.,])(?:(?<!-)|(?<=-)(?=\d[\d.,]*\s?(?:[km](?![a-z0-9])|\s?(?:{_CUR_PLAIN})))))"
+    rf"(?:(?<![A-Za-z])(?P<pre>{_PRE}|\$)\$?\s*(?:[:=\-]|//)?\s*(?:(?<=[:=])\$+\s*)?|(?<![A-Za-z0-9])(?<!\d[.,])(?:(?<!-)|(?<=-)(?=\d[\d.,]*\s?(?:[km](?![a-z0-9])|\s?(?:{_CUR_PLAIN})))))"
     rf"(?P<num>{_NUM})\s?(?P<suf>k|m)?"
     rf"(?:(?P<gap>\s?)(?P<post>{_POST}|\$|u(?![a-z]))(?![a-z])|(?![a-z0-9]))",
     re.I,
@@ -206,7 +206,7 @@ def parse_price(
         if post and not pre:
             # "Wim Jub 11 HKD121500": the currency after "11" is the prefix of the NEXT number.
             # "212000aed 450000hkd": here it is the suffix of the number before it.
-            nxt = re.match(r"(\s*)[:=]?\$?\d", masked[m.end():])
+            nxt = re.match(r"(\s*)[:=]?\$*\d", masked[m.end():])   # "usd=$$510K": two dollar signs
             if nxt is not None:
                 small = not m.group("suf") and re.fullmatch(r"\d{1,3}", m.group("num")) is not None
                 gap = m.start("post") > (m.end("suf") if m.group("suf") else m.end("num"))
