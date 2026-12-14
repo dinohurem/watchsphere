@@ -1379,7 +1379,10 @@ def _disambiguate_matches(matches: list[dict], line_tokens: list[str]) -> list[d
 
     # Build resolved tokens: expand abbreviations to canonical names
     resolved_tokens = []
-    stripped_tokens = _strip_metal_tokens(line_tokens)
+    # 'Diamond-Set' is the words 'diamond' and 'set' ('Black, Diamond-Set' is the gem-set 126505g)
+    stripped_tokens = [p for tok in _strip_metal_tokens(line_tokens)
+                       for p in (str(tok).split('-') if re.fullmatch(r'[A-Za-z]{3,}(?:-[A-Za-z]{2,})+', str(tok).strip('.,;:!()[]'))
+                                 else [tok]) if p]
     for i, token in enumerate(stripped_tokens):
         t = _fold(token).strip('.,;:!()[]')
         if not re.search(r'[a-z0-9]', t):

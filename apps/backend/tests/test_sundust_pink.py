@@ -59,3 +59,10 @@ def test_a_list_line_with_pink_goes_to_review():
 @pytest.mark.parametrize("tokens", [["pink", "2020", "used", "-", "hkd"], ["pink", "/", "used", "|"]])
 def test_punctuation_is_no_descriptor(index, tokens):
     assert _by_ref(index, "999505", tokens) == (["999505 Sundust", "999505A Sundust"], True)
+
+
+def test_a_hyphenated_word_counts_with_its_parts():
+    cat = "\n".join([_w("999507g", "999507", "Black + Diamond", ["999507 black diamond"]),
+                     _w("999507 Blk", "999507", "Black", ["999507 black"])])
+    idx = asyncio.run(svc.build_watch_index(cat))
+    assert _by_ref(idx, "999507", ["black,", "diamond-set"]) == (["999507g"], False)
