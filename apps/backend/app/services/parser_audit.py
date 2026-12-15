@@ -70,7 +70,8 @@ _DEDUCT = re.compile(r"(?<![\w.,/])-\s*(\d{1,2}(?:\.\d)?)(?![\d.,%/])|(?<![\d.,]
 # "22y", "25 Year Warranty Card", "12-year card": a card year in two digits. Not "for 24 years": a
 # duration as often as a year, so the parser leaves it alone and the audit does not demand it.
 # "21yHK$226,800": the year glued to the currency that follows it
-_YEAR2_Y = re.compile(r"(?<![\d.,])(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS]?)?)"
+# "ntpt,22y": a comma or dot after a word is a separator; only "1,22y" / "1.22y" (a number) is no year
+_YEAR2_Y = re.compile(r"(?<!\d)(?<!\d[.,])(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS]?)?)"
                       r"(?:(?![a-zA-Z])|(?=(?:hk\$|us\$|hkd|usdt|usd|eur|aed|chf|sgd|gbp)(?![a-z])))", re.I)
 # "2025.2", "2024.12": year and month with a dot (not "2025.5k", a price)
 _YEAR_DOT_MONTH = re.compile(r"(?<![\d.,])((?:19|20)\d{2})\.(1[0-2]|0?[1-9])(?!\d)(?!\s*[kKmM](?![a-zA-Z]))")
@@ -274,6 +275,9 @@ def _finding(code: str, order: dict, why: str, line: str) -> dict[str, Any]:
         "dealer": order.get("whatsapp_phone"),
         "side": order.get("order_type"),
         "line": (line or "")[:300],
+        # the whole message: a finding on a multi-line message cannot be reproduced from the shown line alone
+        "source_text": (order.get("source_text") or "")[:2000],
+        "date_from_photo": bool(order.get("date_from_photo")),
         "price": order.get("price"),
         "currency": order.get("currency"),
         "year": order.get("year"),
@@ -604,6 +608,10 @@ def watch_tokens(line: str) -> list[str]:
     return toks
 
 
+# a bare amount ("305000", "144000-42": a price with a discount or size behind it) that a watch line may use
+_BARE_AMOUNT = re.compile(r"^\d{5,7}(?:-\d{1,2})?$")
+
+
 def line_owners(lines: list[str], refs: set[str]) -> list[int]:
     """For every line the index of the watch line that owns it: -1 for a header (before the first watch
     line) or a line after an empty line. A watch line is a line with a reference-like token (or the offer's
@@ -611,13 +619,22 @@ def line_owners(lines: list[str], refs: set[str]) -> list[int]:
     price or a condition on the next line is the same offer)."""
     owners: list[int] = []
     current = -1
+    priced = False  # the current block already carries a price
     for i, ln in enumerate(lines):
         if not ln.strip():
             current = -1
             owners.append(-1)
             continue
-        if watch_tokens(ln) or (refs and mentions_ref(ln, refs)):
-            current = i
+        toks = watch_tokens(ln)
+        own = bool(refs and mentions_ref(ln, refs))
+        # "RM037 RG snow black lips" / "2026 new 305000", "5200-0153-B52A" / "2026-N12 144000-42": under a watch
+        # line without a price, a bare amount is that watch's price, not another watch (audit of 15 Dec 2026)
+        if toks and not own and current >= 0 and not priced and all(_BARE_AMOUNT.match(t) for t in toks):
+            toks = []
+        if toks or own:
+            current, priced = i, False
+        if current >= 0 and _price_like(ln):
+            priced = True
         owners.append(current)
     return owners
 
@@ -988,7 +1005,7 @@ def email_lines(result: dict[str, Any], per_code: int = 3) -> list[str]:
         old = stale.get(code, 0)
         lines.append(f"{code}: {n}" + (f" ({old} old parser)" if old else ""))
         for ex in result["examples"].get(code, [])[:per_code]:
-            mark = " [old parser]" if ex.get("stale") else ""
+            mark = (" [old parser]" if ex.get("stale") else "") + (" [date from photo]" if ex.get("date_from_photo") else "")
             lines.append(f"    {ex.get('ws_code')} | {ex.get('dealer')} | {ex.get('line')} | {ex.get('why')}{mark}")
     return lines
 

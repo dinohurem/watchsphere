@@ -759,6 +759,9 @@ _OMEGA_UNDOTTED_RE = re.compile(r"(?<![\d.+])([1-5]\d{2})(\d{2})(\d{2})(\d{2})(\
 # only the glued forms: a free-standing "vixi" is in the catalogue aliases already ("<reference> vixi <colour> jub")
 _VIXI_RE = re.compile(r"(?<=\d)vixi(jub|oys)?(?![a-z])|(?<![a-z])vixi(jub|oys)(?![a-z])", re.I)
 _BAGUETTE_TYPO_RE = re.compile(r"(?<![a-z])(?:baquette|bagette|baggette|baguete)(?![a-z])", re.I)
+# "PP5738/1R-001", "pp5167R": the Patek "PP" glued to the reference. Unseparated it hides the reference, and a
+# list of such lines was read as one listing that took a neighbour line's month (parser audit, 15 Dec 2026)
+_PP_GLUED_RE = re.compile(r"(?<![A-Za-z0-9])(pp)(?=[3-7]\d{3}(?:/\d|[A-Za-z]{1,3}(?![A-Za-z])|-\d{3}))", re.I)
 
 
 def _clean_message(content: str) -> str:
@@ -767,6 +770,7 @@ def _clean_message(content: str) -> str:
     references written without dots get their dots back."""
     text = "\n".join(_ws_clean(line) for line in content.split("\n"))
     text = _BAGUETTE_TYPO_RE.sub("baguette", text)   # "baquette": the catalogue aliases spell it "baguette"
+    text = _PP_GLUED_RE.sub(r"\1 ", text)
     # "<reference>vixi", "vixijub": the catalogue spells the VI/IX dial "VIIX"
     text = _VIXI_RE.sub(lambda m: "viix" + (" " + (m.group(1) or m.group(2)) if (m.group(1) or m.group(2)) else ""), text)
     return _OMEGA_UNDOTTED_RE.sub(lambda m: ".".join(m.groups()), text)
@@ -4425,6 +4429,12 @@ def _read_line_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> Dat
         cy = re.fullmatch(r"([a-z]{3,4}[ \t]*:?[ \t]*)((?:19|20)\d\d)", g, re.I)
         if cy and re.search(r"\d[\d,.]*[ \t]?[kKmM]?[ \t]*$", text[:m.start()]) and not after[:1].isdigit():
             return " " * len(cy.group(1)) + cy.group(2)
+        # "21000$ 2026", "41.100€ 2024": a currency sign glued behind the amount, then the year (parser audit,
+        # 15 Dec 2026: the year was masked as the price "$ 2026" and the offer lost it)
+        sy = re.fullmatch(r"([$€£¥][ \t]+)((?:19|20)\d\d)", g)
+        if sy and re.search(r"\d[kKmM]?$", text[:m.start()]) and not after[:1].isdigit() \
+                and not re.match(r"[ \t]*[kKmM](?![a-z])|[.,]\d", after, re.I):
+            return " " * len(sy.group(1)) + sy.group(2)
         # "complete set in 2018..10200USD", "not used in 2005,.31200USD": a year, a run of dots/commas, then the
         # price; the amount pattern must not swallow the year into the price
         yd = re.match(r"((?:19[6-9]|20[0-2])\d)[.,]{2,}(?=\d)", g)
