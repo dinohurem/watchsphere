@@ -67,10 +67,10 @@ _YEAR4 = re.compile(r"(?<![A-Za-z0-9$€£¥])(?<!\d[.,])((?:19|20)\d{2})(?![\d]
                     # "nos2023", "new2024": the condition glued to the year
                     r"|(?:(?<=[nN][oO][sS])|(?<=[nN][eE][wW]))((?:19|20)\d{2})(?!\d)")
 _DEDUCT = re.compile(r"(?<![\w.,/])-\s*(\d{1,2}(?:\.\d)?)(?![\d.,%/])|(?<![\d.,])(\d{1,2}(?:\.\d)?)\s*(links?\b|off\b)", re.I)
-# "22y", "25 Year Warranty Card", "12-year card": a card year in two digits. Not "for 24 years": a
+# "22y", "ntpt,22y", "25 Year Warranty Card", "12-year card": a card year in two digits. Not "for 24 years": a
 # duration as often as a year, so the parser leaves it alone and the audit does not demand it.
 # "21yHK$226,800": the year glued to the currency that follows it
-_YEAR2_Y = re.compile(r"(?<![\d.,])(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS]?)?)"
+_YEAR2_Y = re.compile(r"(?<![\d.])(?<!\d,)(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS]?)?)"
                       r"(?:(?![a-zA-Z])|(?=(?:hk\$|us\$|hkd|usdt|usd|eur|aed|chf|sgd|gbp)(?![a-z])))", re.I)
 # "2025.2", "2024.12": year and month with a dot (not "2025.5k", a price)
 _YEAR_DOT_MONTH = re.compile(r"(?<![\d.,])((?:19|20)\d{2})\.(1[0-2]|0?[1-9])(?!\d)(?!\s*[kKmM](?![a-zA-Z]))")
@@ -586,6 +586,10 @@ _NOISE = re.compile(
     r"|(?:hk)?[$€£¥]\s*\d[\d.,]*[kKmM]?(?:\s*-\s*\d+(?:\.\d+)?%?)?"
     r"|\d[\d.,]*\s*(?:hkd|hk|usdt|usd|aed|eur|euro|chf|gbp|rmb|cny)(?![A-Za-z])|\d[\d.,]*\s*[$€£¥](?!\s*\d)", re.I)
 _WEAK_REF = re.compile(r"^\d{3}\.\d{3}$")
+# "XYZ8AB 2024 USED": a capitals model code with a single digit, a watch line ref_tokens does not see
+_CAPS_CODE = re.compile(r"^(?=[A-Z0-9]*\d)(?=(?:[0-9]*[A-Z]){3})(?![0-9]+MM$)[A-Z][A-Z0-9]{4,9}$")
+# "W11 73100", "2026 new 305100", "N12  409100-22": a price, its discount and a date under a watch line
+_PRICE_NUM = re.compile(r"^\d{4,7}(?:-\d{1,2}(?:\.\d)?)?$")
 _YEAR_WORD = re.compile(r"^(?:19|20)\d{2}[A-Za-z]+$")  # "2017Watch", "2024Y"
 
 
@@ -594,6 +598,8 @@ def watch_tokens(line: str) -> list[str]:
     price as often as a Cartier/Omega reference, so it never splits a block on its own)."""
     cleaned = _NOISE.sub(" ", line or "")
     toks = [t for t in ref_tokens(cleaned) if not _WEAK_REF.match(t) and not _YEAR_WORD.match(t)]
+    toks += [t for t in (re.sub(r"^[^\w]+|[^\w]+$", "", r) for r in cleaned.split())
+             if _CAPS_CODE.match(t) and not _NOT_REF.match(t) and not _PRICE_TOKEN.match(t) and t not in toks]
     # a line that is only a number ("🔖 17544", a stock id) is not a watch line of its own
     if toks and all(t.isdigit() for t in toks):
         rest = cleaned
@@ -616,7 +622,12 @@ def line_owners(lines: list[str], refs: set[str]) -> list[int]:
             current = -1
             owners.append(-1)
             continue
-        if watch_tokens(ln) or (refs and mentions_ref(ln, refs)):
+        if refs and mentions_ref(ln, refs):
+            current = i
+        elif (toks := watch_tokens(ln)) and not (
+                current >= 0 and all(_PRICE_NUM.match(t) for t in toks)
+                and not has_price_like("\n".join(lines[current:i]))):
+            # a number under a watch line that has no price yet is that watch's price, not a new watch
             current = i
         owners.append(current)
     return owners
@@ -649,7 +660,8 @@ def own_block(order: dict, lines: list[str]) -> Optional[tuple[list[int], list[i
 
 
 _MONTHS = {m: n for n, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
-_YEAR_SLASH_MONTH = re.compile(r"(?<![\d.,/])(?:19|20)\d{2}\s*[/.\-]\s*(1[0-2]|0?[1-9])(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
+# not "2024 - 1.30m": a year and a price
+_YEAR_SLASH_MONTH = re.compile(r"(?<![\d.,/])(?:19|20)\d{2}\s*[/.\-]\s*(1[0-2]|0?[1-9])(?![\d/]|[.,]\d)(?!\s*[kKmM](?![a-zA-Z]))")
 
 
 # "W10/W11", "N1/N10" (alternatives), but not "N8/26" (month/year, read by _MONTH_YEAR) or "N6/84k" (month/price)
@@ -833,6 +845,10 @@ def check_currency(order: dict, text: str, lines: list[str]) -> list[dict]:
     written = written_currencies("\n".join(ln for ln in own[0].split("\n") if re.search(r"\d", ln)))
     if cur == "USD" and "$" in own[0]:
         return []  # "$8900 HKD69k": the dollar sign is the stored USD price
+    # "💥525100 HKD" above the watch line, "💥82100 USDT" below it: the stored price is the header's
+    placed = own_block(order, lines) if _nonempty(lines) >= 2 else None
+    if placed and any(price_in_line(order["price"], lines[i]) and cur in written_currencies(lines[i]) for i in placed[2]):
+        return []
     if len(written) == 1 and cur not in written:
         return [_finding("CURRENCY_MISMATCH", order, f"stored currency {cur or 'none'}, the line writes {sorted(written)[0]}", own[1])]
     return []

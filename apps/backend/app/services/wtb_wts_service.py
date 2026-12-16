@@ -1081,7 +1081,15 @@ def _normalize_price_text(text: str) -> str:
     text = _SG_USD_PREFIX_RE.sub(lambda m: 'sgd ' if m.group(1).lower().startswith('s') else 'usd ', text)
     text = _CURRENCY_TYPO_RE.sub('hkd', text)
     text = _CURRENCY_SEP_RE.sub(lambda m: m.group(1) + ' ', text)
+    # 'naked$210100': a word glued to the currency sign of the amount (not 'HK$', 'US$', 'S$')
+    text = _WORD_GLUED_SIGN_RE.sub(
+        lambda m: m.group(1) if m.group(1).lower() in _SIGN_PREFIXES else m.group(1) + ' ', text)
     return text
+
+
+_WORD_GLUED_SIGN_RE = re.compile(r'(?<![A-Za-z])([A-Za-z]+)(?=[$€£¥][ \t]?\d)')
+_SIGN_PREFIXES = {'hk', 'us', 'u', 's', 'sg', 'au', 'a', 'c', 'ca', 'nt', 'nz', 'r',
+                  'hkd', 'usd', 'usdt', 'sgd', 'aud', 'cad', 'eur', 'gbp', 'chf', 'aed', 'rmb', 'cny', 'jpy'}  # 'USD$780,100'
 
 
 _EMOJI_RE = re.compile(
@@ -1104,6 +1112,9 @@ _EMOJI_RE = re.compile(
 _clean_text_cache: dict[str, str] = {}
 
 
+_GLUED_BRAND_RE = re.compile(r'(?<![A-Za-z0-9])(AP|PP|ap|pp|Ap|Pp)(?=\d{4,5}(?:/\d{1,4})?[A-Za-z])')
+
+
 def _clean_text(text: str) -> str:
     """Remove emoji and special decorative chars from text. Results are cached.
     Emoji are replaced with a space so adjacent tokens stay separated
@@ -1114,6 +1125,9 @@ def _clean_text(text: str) -> str:
     # 💲 is a dollar sign and ： a colon, not decoration — keep their meaning.
     cleaned = text.replace('💲', '$').replace('：', ':')
     cleaned = _EMOJI_RE.sub(' ', cleaned)
+    # 'PP9738/1R-001', 'AP15510ST': the brand initials glued to the reference (Dec 15: such a line was read as
+    # no reference, and its block took the month of the next watch's line)
+    cleaned = _GLUED_BRAND_RE.sub(r'\1 ', cleaned)
     # Collapse runs of whitespace created by emoji substitution
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
     # Limit cache size to prevent memory issues
@@ -3720,6 +3734,11 @@ def _strip_prices_and_years(text: str, refs: list[str]) -> str:
     return re.sub(r"\s{2,}", " ", keep).strip()
 
 
+# a short model code the catalogue may not know: 'UP-01', 'XY12', 'AB-12-03' (not 'N4', 'W11', 'HKD360')
+_SHORT_MODEL_RE = re.compile(
+    r"(?<![\w$])(?!(?:hkd|usdt?|usd|eur|chf|gbp|aed|sgd|rmb|cny|hk|us)-?\d)[A-Za-z]{2,4}-?\d{2,3}(?:-\d{2})?(?![\w$])", re.I)
+
+
 def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -> Optional[list[str]]:
     """One watch listed several times in one message, usually different years (Kenan, 25 Nov 2026):
         228238a champ 2019 hkd359k / 228238a champ 2022 hkd397k ...     (the reference on every line)
@@ -3733,6 +3752,23 @@ def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -
     # a watch named in words right below the known watch's priced line, its price on the next line
     # ('XYZ 45mm steel tourbillon' / '$1,010,000 hkd Used 2019'): that price is the other watch's, not a second offer
     first_priced_ref = next((i for i in sorted(ref_lines) if _line_has_price(lines[i])), None)
+    # a priced line naming something above the watch, whose own line holds its own price ('Nickname 2018
+    # HKD:200100' / '126610LN ... 2017 HKD:150100', 'XY-01 2024 HKD:7000100' / ...): another watch's listing.
+    # It stays a listing of its own, without this watch's lines (Dec 15: the pair became one offer of this
+    # watch with the other line's year)
+    alone: set[int] = set()
+    if (first_priced_ref is not None and first_priced_ref == min(ref_lines)
+            and _line_has_price(re.sub(r"(?<![\w.])\d{2}(?:[.,]\d)?\s?mm\b", " ",  # '41MM' is a size, no '41m' price
+                                       _strip_ref_tokens(lines[first_priced_ref], ref_lines[first_priced_ref]), flags=re.I))):
+        # the watch's own number in the line ('$126610ln grey' above '126610lv green'): a sibling of this watch
+        family = {d for r in ref_lines[first_priced_ref] for d in re.findall(r"\d{4,}", str(r))}
+        alone = {i for i in range(first_priced_ref) if i not in foreign and _line_has_price(lines[i])
+                 and not any(d in lines[i] for d in family)
+                 and (_has_reflike_token(lines[i]) or _SHORT_MODEL_RE.search(_clean_text(lines[i])) or any(
+                     w.lower() not in _NOT_A_NAME_WORD for w in re.findall(r"[A-Za-z]{3,}", _clean_text(lines[i]))))}
+        # all or nothing: a bare year and price among them ('2017y 340k usdt') belongs to a watch named further up
+        if any(_line_has_price(lines[i]) and i not in foreign and i not in alone for i in range(first_priced_ref)):
+            alone = set()
     if first_priced_ref is not None:
         for i in range(first_priced_ref + 2, len(lines)):
             above = lines[i - 1]
@@ -3764,17 +3800,18 @@ def _same_watch_segments(lines: list[str], ref_lines: dict, watch_index: dict) -
             segs.append((i, line))
     if len(segs) < 2:
         return None
+    own = [(i, t) for i, t in segs if i not in alone]
     ref_of = {i: refs for i, refs in ref_lines.items()}
-    with_ref = [bool(find_references(t, watch_index)) for _, t in segs]
-    with_year = [bool(_SEG_YEAR_RE.search(_strip_ref_tokens(t, ref_of.get(i, [])))) for i, t in segs]
+    with_ref = [bool(find_references(t, watch_index)) for _, t in own]
+    with_year = [bool(_SEG_YEAR_RE.search(_strip_ref_tokens(t, ref_of.get(i, [])))) for i, t in own]
     if not (all(with_ref) or all(with_year)):
         return None
     seg_lines = {i for i, _ in segs}
-    context = [l for i, l in enumerate(lines) if i not in seg_lines and i not in foreign]
-    ref_text = next((t for (i, t), has in zip(segs, with_ref) if has), None)
-    watch_part = _strip_prices_and_years(ref_text, ref_of.get(segs[with_ref.index(True)][0], [])) if ref_text else ""
-    out = []
-    for (i, t), has in zip(segs, with_ref):
+    context = [l for i, l in enumerate(lines) if i not in seg_lines and i not in foreign and i not in alone]
+    ref_text = next((t for (i, t), has in zip(own, with_ref) if has), None)
+    watch_part = _strip_prices_and_years(ref_text, ref_of.get(own[with_ref.index(True)][0], [])) if ref_text else ""
+    out = [t for i, t in segs if i in alone]
+    for (i, t), has in zip(own, with_ref):
         parts = list(context)
         if not has and watch_part and not any(watch_part in c for c in context):
             parts.append(watch_part)
@@ -3845,7 +3882,9 @@ _AMOUNT_WITH_CURRENCY_RE = re.compile(
     r"(?![ \t]*[:=]?[ \t]*\d[\d.,]*(?:[ \t]?[km])?(?![\d.,a-z]))", re.I)
 
 
-_CAPS_CODE_RE = re.compile(r"(?<![\w])[A-Z]{2,}\d{2,}[A-Z]{2,}[A-Z0-9\-]*(?![\w])")
+# 'ABCDEF03GHIJK-A', 'XY8ABC' (Dec 15: a one-digit capitals model code, its year and condition went to the
+# known watch above it)
+_CAPS_CODE_RE = re.compile(r"(?<![\w])(?:[A-Z]{2,}\d{2,}[A-Z]{2,}[A-Z0-9\-]*|[A-Z]{1,3}\d[A-Z]{3,})(?![\w])")
 _LEADING_BARE_REF_RE = re.compile(r"^[\W_]*(\d{5,8})(?=\s)")
 
 
@@ -4224,15 +4263,28 @@ _NOT_A_NAME_WORD = {
 }
 
 
+# words around a price that name no watch ('Our price: $54,100 (price is negotiable)')
+_PRICE_TALK_WORD = {
+    "our", "your", "the", "for", "and", "with", "price", "prices", "negotiable", "nego", "net", "contact", "details",
+    "discount", "offer", "available", "asking", "best", "final", "special", "deal", "fixed", "cash", "firm",
+    "retail", "wholesale", "sale", "sell", "selling", "wts", "wtb", "now", "today", "call", "please", "plz",
+}
+
+
+_VINTAGE_YEAR_RE = re.compile(r"(?<![\w.])19[5-9]\d\s?(?:y|yr|year)?(?![\w.])", re.I)
+
+
 def _is_unreferenced_full_listing(line: str, watch_index: dict) -> bool:
     """A line that is a whole listing of its own - a price, a year or month, and a description of at least two
     words - without any reference the catalogue knows. Two words, so '2022 hkd 320k' (one more price of the
     watch above) and 'Used 2021 hkd 90k' are not."""
     if detect_brand_header(line) or find_references(line, watch_index) or not _line_has_price(line):
         return False
-    if not (extract_year_from_line(line) or extract_month_year_from_text(line)):
-        return False
     words = [w for w in re.findall(r"[A-Za-z]{3,}", _clean_text(line)) if w.lower() not in _NOT_A_NAME_WORD]
+    if not (extract_year_from_line(line) or extract_month_year_from_text(line) or _VINTAGE_YEAR_RE.search(line)):
+        # no date: a watch named in three words or more ('Used Maker Enamel Tourbillon naked 400k hkd', Dec 15:
+        # such lines under a priced Rolex line gave it their price and a 1993 year)
+        return len([w for w in words if w.lower() not in _PRICE_TALK_WORD]) >= 3
     return len(words) >= 2
 
 
@@ -4439,7 +4491,8 @@ def _read_line_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> Dat
         g, after = m.group(0), text[m.end():]
         # "4400000 hkd 2022" / "$1,100,000hkd 2024": the amount came first, so the number behind the currency
         # is the year, not a price (parser audit, Nov 2026)
-        cy = re.fullmatch(r"([a-z]{3,4}[ \t]*:?[ \t]*)((?:19|20)\d\d)", g, re.I)
+        # "31000$ 2025": the same with the dollar sign glued behind the amount
+        cy = re.fullmatch(r"((?:[a-z]{3,4}|hk\$|us\$|[$€£¥])[ \t]*:?[ \t]*)((?:19|20)\d\d)", g, re.I)
         if cy and re.search(r"\d[\d,.]*[ \t]?[kKmM]?[ \t]*$", text[:m.start()]) and not after[:1].isdigit():
             return " " * len(cy.group(1)) + cy.group(2)
         # "complete set in 2018..10200USD", "not used in 2005,.31200USD": a year, a run of dots/commas, then the
@@ -4450,8 +4503,10 @@ def _read_line_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> Dat
         # "€108,750 126506A 2025 usdt payment": a year in front of a bare currency label, with a price already
         # written earlier in the line (the label is the payment currency, the number is no amount)
         yl = re.fullmatch(r"((?:19[6-9]|20[0-2])\d)[ \t]*(?:usdt|usd|hkd|eur|euro|gbp|chf|aed|sgd|cny|rmb|jpy)", g, re.I)
-        if yl and not re.match(r"[ \t]*[:=]?[ \t]*(?:hk\$|us\$|[$€£¥])?[ \t]*\d", after) and \
-                re.search(r"[$€£¥][ \t]?\d", text[:m.start()]):
+        # "5212A white 2023 USDT full set HKD 301K": the same with the price written later in the line
+        if yl and not re.match(r"[ \t]*[:=]?[ \t]*(?:hk\$|us\$|[$€£¥])?[ \t]*\d", after) and (
+                re.search(r"[$€£¥][ \t]?\d", text[:m.start()]) or _CUR_THEN_AMOUNT_RE.search(after)
+                or re.search(r"\d[\d,.]*[ \t]?[kKmM]?[ \t]*(?:hk\$|hkd|usdt?|eur|euros?|aed|rmb|cny|chf|gbp|€|£|\$)(?![a-z])", after, re.I)):
             return yl.group(1) + " " * (len(g) - 4)
         # "hkd 11/2026": the price pattern must not eat the month of a date behind the price
         if re.search(r"(?<![\d.,])(?:\d{1,2}|20[0-2]\d)$", g) and re.match(r"[/.\-]\d", after):
