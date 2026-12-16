@@ -1081,12 +1081,16 @@ def _normalize_price_text(text: str) -> str:
     text = _SG_USD_PREFIX_RE.sub(lambda m: 'sgd ' if m.group(1).lower().startswith('s') else 'usd ', text)
     text = _CURRENCY_TYPO_RE.sub('hkd', text)
     text = _CURRENCY_SEP_RE.sub(lambda m: m.group(1) + ' ', text)
+    # '$107,100HKDHKD': a currency code typed twice is one currency (Dec 16: the doubled code hid the '500'
+    # and the price was read as 107,000)
+    text = _DOUBLED_CUR_RE.sub(r'\1', text)
     # 'naked$210100': a word glued to the currency sign of the amount (not 'HK$', 'US$', 'S$')
     text = _WORD_GLUED_SIGN_RE.sub(
         lambda m: m.group(1) if m.group(1).lower() in _SIGN_PREFIXES else m.group(1) + ' ', text)
     return text
 
 
+_DOUBLED_CUR_RE = re.compile(r'(?<![a-z])(hkd|usdt|usd|eur|gbp|chf|aed|sgd|rmb|cny|jpy)[ \t]?\1(?![a-z])', re.I)
 _WORD_GLUED_SIGN_RE = re.compile(r'(?<![A-Za-z])([A-Za-z]+)(?=[$€£¥][ \t]?\d)')
 _SIGN_PREFIXES = {'hk', 'us', 'u', 's', 'sg', 'au', 'a', 'c', 'ca', 'nt', 'nz', 'r',
                   'hkd', 'usd', 'usdt', 'sgd', 'aud', 'cad', 'eur', 'gbp', 'chf', 'aed', 'rmb', 'cny', 'jpy'}  # 'USD$780,100'

@@ -163,3 +163,19 @@ def test_a_currency_code_glued_to_the_dollar_sign_keeps_its_currency():
 def test_price_talk_is_no_listing_of_its_own():
     text = "Our price: *$54,100* ( price is negotiable )\nSOME MAKER 41MM BLACK DIAL 5212A\nContact for details"
     assert _row(text, "5212A")["Preis"] == "54,100 HKD"   # a bare $ from a +852 number
+
+
+# --- Dec 16 -------------------------------------------------------------------------------------------------
+
+def test_a_currency_code_typed_twice_is_one_currency():
+    assert _row("126610LN N11 $107,600HKDHKD", "126610LN")["Preis"] == "107,600 HKD"
+
+
+def test_the_gold_purity_after_a_reference_is_no_discount():
+    row = _row('2004 Maker "Nick" 5212A - 18ct White Gold Green Stone. $73,100', "5212A")
+    assert row["Preis"] == "73,100 HKD"
+    assert "Retail" not in (row.get("Bemerkungen") or "")
+
+
+def test_a_month_code_glued_to_the_price_by_a_comma():
+    assert pa.price_in_line(455100, "126610LN blk,2026y❤n5,455.1k hKD")

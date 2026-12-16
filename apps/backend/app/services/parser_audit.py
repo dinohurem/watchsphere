@@ -135,6 +135,8 @@ def _close(a: float, b: float, rel: float = 0.0002) -> bool:
 
 
 def price_in_line(price: float, line: str) -> bool:
+    # "❤n5,455k": a month code, a comma, then the price (not 5,455k)
+    line = re.sub(r"(?<![a-z0-9])([nw]\d{1,2}),(?=\d)", r"\1 ", line or "", flags=re.I)
     for _tok, v, _marked in line_numbers(line):
         if _close(v, price):
             return True
