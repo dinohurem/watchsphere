@@ -10,6 +10,7 @@ list price x (1 - discount). Rules (discount test chat, 25 Nov 2026):
   * a number followed by "new" or 90 and above is a condition grade ("99% new"), never a discount
   * over 70 % is impossible (a typo): the line goes to review
   * "46800 - 14% = 40248": the dealer's own result wins
+  * "- 18ct White Gold" is the gold, not a discount
 """
 import re
 from dataclasses import dataclass
@@ -32,7 +33,7 @@ _DATE_TOK = (r"(?:[nw][ \t]?\d{1,2}(?:[/.-]\d{2,4})?|\d{1,2}[/.]\d{2,4}|(?:19|20
 _GAP = (r"(?:[ \t]*(?://+|\||,|\())*[ \t]*(?:" + _DATE_TOK + r"[ \t]*(?:(?://+|\||,)[ \t]*)*)?"
         r"(?:(?<=[\s/|,(])(?P<word>retail|list|rrp|msrp|[a-z]{1,4})[ \t]*(?:(?://+|\||,|\()[ \t]*)*)?")
 _DISC = (r"(?P<minus>-|−|less[ \t]+|minus[ \t]+|off[ \t]+)?[ \t]*\(?[ \t]*(?P<minus2>-)?[ \t]*(?P<pct>\d{1,3}(?:[.,]\d{1,2})?)"
-         r"(?![\d/]|-\d|[.,]\d|[ \t]?[km](?![a-z])|[ \t]*(?:pcs|pieces?|days?|mm|x|links?)\b)[ \t]*(?P<pc>%)?(?P<new>[ \t]*new)?[ \t]*\)?"
+         r"(?![\d/]|-\d|[.,]\d|[ \t]?[km](?![a-z])|[ \t]*(?:pcs|pieces?|days?|mm|x|links?|ct|kt|carats?|karats?)\b)[ \t]*(?P<pc>%)?(?P<new>[ \t]*new)?[ \t]*\)?"
          rf"(?:[ \t]*=[ \t]*(?:{_CUR})?[ \t]*(?P<res>{_NUM})[ \t]?(?P<ressuf>[km](?![a-z]))?)?")
 _RX = re.compile(_PRICE + _GAP + _DISC, re.I)
 # "less 16" / "-16%" with no price in front: a discount without a price
