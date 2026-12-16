@@ -1379,11 +1379,14 @@ def _disambiguate_matches(matches: list[dict], line_tokens: list[str]) -> list[d
 
     # Build resolved tokens: expand abbreviations to canonical names
     resolved_tokens = []
-    stripped_tokens = _strip_metal_tokens(line_tokens)
+    # 'Diamond-Set' is the words 'diamond' and 'set' ('Black, Diamond-Set' is the gem-set 126505g)
+    stripped_tokens = [p for tok in _strip_metal_tokens(line_tokens)
+                       for p in (str(tok).split('-') if re.fullmatch(r'[A-Za-z]{3,}(?:-[A-Za-z]{2,})+', str(tok).strip('.,;:!()[]'))
+                                 else [tok]) if p]
     for i, token in enumerate(stripped_tokens):
         t = _fold(token).strip('.,;:!()[]')
-        if not t:
-            continue
+        if not re.search(r'[a-z0-9]', t):
+            continue  # a lone '-' / '/' / '|' is punctuation: it "matched" the hyphen of a 'Pink Bag-dia' dial
         if t == 'full' and i + 1 < len(stripped_tokens) and _fold(stripped_tokens[i + 1]).startswith(('dia', 'drill', 'pave')):
             resolved_tokens.append([t])  # "RM010RG Full diamond": the setting, not "full set"
             continue
@@ -1400,7 +1403,9 @@ def _disambiguate_matches(matches: list[dict], line_tokens: list[str]) -> list[d
                  'hkd', 'usd', 'usdt', 'eur', 'gbp', 'chf', 'both', 'tag', 'sticker',
                  'brand', 'sell', 'buy'):
             continue
-        resolved_tokens.append(_resolve_descriptor(t))
+        # A Sundust dial is pink: "116505 pink" fits the plain Sundust as well as the "Pink Bag-dia" one,
+        # so the word alone leaves the variant open (review) instead of picking the dial that spells "pink".
+        resolved_tokens.append(_resolve_descriptor(t) + (["sundust"] if t == "pink" else []))
 
     # Build a single string of all remaining tokens (resolved) for multi-word matching
     all_resolved = []
@@ -2157,6 +2162,8 @@ def _has_descriptor_conflict(candidate: dict, line_tokens: Optional[list[str]]) 
         canonical = WATCH_DESCRIPTOR_ALIASES.get(word)
         if canonical:
             expanded.append(canonical.lower())
+        if word == "sundust":
+            expanded.append("pink")  # a Sundust dial is pink
     haystack = haystack + " " + " ".join(expanded)
 
     stripped_toks = _strip_metal_tokens(line_tokens)
@@ -3842,11 +3849,16 @@ _CAPS_CODE_RE = re.compile(r"(?<![\w])[A-Z]{2,}\d{2,}[A-Z]{2,}[A-Z0-9\-]*(?![\w]
 _LEADING_BARE_REF_RE = re.compile(r"^[\W_]*(\d{5,8})(?=\s)")
 
 
+_RETAIL_WORD_RE = re.compile(r"retail|(?<![a-z])(?:rrp|msrp|list\s*price|price|retail\s*price)(?![a-z])", re.I)
+
+
 def _bare_ref_name_line(line: str, watch_index: dict) -> bool:
     """'999999 green floral jub': one bare reference number and words, no price, no date - an unknown watch's
     reference line whose price and date come on the line(s) below."""
     if not line.strip() or detect_brand_header(line) or find_references(line, watch_index) or _line_priced(line):
         return False
+    if _RETAIL_WORD_RE.search(line):
+        return False                    # 'HK retail 188500', 'RRP 99000': a list price, no reference (Dec 14 replay)
     if extract_year_from_line(line) or extract_month_year_from_text(line):
         return False
     text = _clean_text(line)
@@ -3955,6 +3967,9 @@ def _line_priced(line: str) -> bool:
     return _line_has_price(line) or bool(find_discount(line)) or bool(extract_price_from_line(line)[0])
 
 
+_CASE_SIZE_RE = re.compile(r"(?<![\w.,])\d{2}(?:[.,]\d)?\s?mm(?![a-z])", re.I)
+
+
 def own_listing_lines(text: str, watch_index: dict) -> str:
     """Price and remarks belong to their own line only (discount test, Nov 2026). A message with ONE known
     reference and other priced lines whose reference the catalogue does not know
@@ -3963,7 +3978,9 @@ def own_listing_lines(text: str, watch_index: dict) -> str:
     lines = [l for l in text.split("\n") if l.strip()]
     if len(lines) < 2:
         return text
-    priced = {i for i, l in enumerate(lines) if _line_priced(l)}
+    # '41MM' / '40 mm' is the case size, no 41 million: a size alone never makes a line priced (Dec 14 replay:
+    # 'AP 15513BA 41MM' looked priced, so its own price line below was taken for another watch's listing)
+    priced = {i for i, l in enumerate(lines) if _line_priced(_CASE_SIZE_RE.sub(" ", l))}
     if len(priced) < 2:
         return text
     ref_idx = [i for i, l in enumerate(lines) if not detect_brand_header(l) and find_references(l, watch_index)]
