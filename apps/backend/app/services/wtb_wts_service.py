@@ -3692,6 +3692,8 @@ def find_references(line: str, watch_index: dict) -> list[str]:
             continue
         if re.match(r'^rm', tok, re.IGNORECASE):
             continue  # handled above
+        if refs and re.fullmatch(r'\d{5,7}u', tok, re.IGNORECASE):
+            continue  # 'XY-01 N3/2026 120100U': USDT glued to the amount behind the reference, a price
         if _is_non_ref_token(tok, masked[m.end():]):
             continue
         if not _token_is_known_ref(tok, watch_index):

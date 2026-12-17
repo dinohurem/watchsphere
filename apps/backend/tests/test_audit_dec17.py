@@ -84,3 +84,11 @@ def test_a_form_and_the_dealers_own_words_are_one_piece():
     text = ("[WTS]\nRolex (116400GV)\nYear: 2024\nCondition: New\nPrice: €8,100.00 (EUR)\n"
             "116400GV Blue\nfull set 2024\n€8.3 shipped")
     assert len(_rows(text)) == 1
+
+
+@pytest.mark.parametrize("line,want", [
+    ("126610LN black  11/2026  150100U", ("126610LN", "11/26", "150,100 USD")),
+    ("126610LN  Black 2022//Used//HKD//150k", ("126610LN", "2022", "150,000 HKD")),
+])
+def test_a_one_line_offer_with_a_glued_u_or_double_slashes_is_an_offer(line, want):
+    assert _rows(line) == [want]
