@@ -30,6 +30,7 @@ _PRICE_SIGNAL = re.compile(
     rf"|(?<![A-Za-z0-9/])\d{{1,3}}(?:[.,]\d{{1,2}})?\s?[km](?![a-z0-9])"   # 530k  1.17m  12.8k
     rf"|(?<![A-Za-z0-9/.,])\d{{1,3}}[.,]\d{{3}}(?:[.,]\d{{3}})*(?![\d/])"   # 11.450  138,000
     rf"|(?<![A-Za-z0-9/.,\-])\d{{5,7}}(?![A-Za-z0-9/.,\-])"                 # 144000
+    rf"|(?<![A-Za-z0-9/.,\-])\d{{5,7}}u(?![A-Za-z0-9])"                     # 450100U (usdt)
     rf"|-\d{{4,7}}-\d{{1,2}}%"                                             # 4020t/000r-b654-474000-25%
     rf"|(?<![A-Za-z0-9/.,])\d{{4,7}}\s?-\s?\d{{1,2}}(?:\.\d)?\s?%",            # 93400-13%
     re.I,
@@ -45,7 +46,8 @@ _YEARISH = re.compile(r"^(?:19|20)\d{2}(?:y|yr|yrs|year|years)?$", re.I)
 _PRICE_TOKEN = re.compile(
     r"^(?:(?:hk|hkd|usdt?|eur|aed|rmb|cny)\d+(?:[.,]\d+)*(?:k|m|mil|w)?(?:hkd|hk|usdt?|usd|eur|euros?|aed|rmb|cny|u)?"      # hkd337k, usdt145k
     r"|\d+(?:[.,]\d+)*(?:k|m|mil|w)(?:hkd|hk|usdt?|usd|eur|euros?|aed|rmb|cny|u)?"                                         # 750k, 244.5k, 158kusdt
-    r"|\d+(?:[.,]\d+)*(?:hkd|hk|usdt?|usd|eur|euros?|aed|rmb|cny))$", re.I)                                                 # 144000hkd
+    r"|\d+(?:[.,]\d+)*(?:hkd|hk|usdt?|usd|eur|euros?|aed|rmb|cny)"                                                          # 144000hkd
+    r"|\d{5,7}u)$", re.I)                                                                                                   # 450100U (usdt)
 _THOUSANDS = re.compile(r"^\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?$")
 _MEASURE_TOKEN = re.compile(r"^\d{1,2}(?:mm|th|st|nd|rd|x|ct|cts|h)$|^\d{1,4}(?:pcs|pc|pieces|units?|links?|days?|hrs?|carat)$", re.I)
 
@@ -170,7 +172,7 @@ def _priced_ref_line(line: str) -> bool:
         return False
     # dealers write the reference first: a later plain number of 5+ digits is the price ("124208 blk  09/2026  286000")
     refs = [refs[0]] + [m for m in refs[1:] if not (m.group(0).isdigit() and len(m.group(0)) >= 5)]
-    rest = line
+    rest = re.sub(r"/{2,}", "  ", line)       # 'Black 2021//Used//HKD//150k': '//' separates, like a space
     for m in reversed(refs):
         rest = rest[:m.start()] + " " + rest[m.end():]
     return bool(_PRICE_SIGNAL.search(rest))
