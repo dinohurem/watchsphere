@@ -4292,6 +4292,34 @@ def _is_unreferenced_full_listing(line: str, watch_index: dict) -> bool:
     return len(words) >= 2
 
 
+_FORM_FIELD_RE = re.compile(r"^[\W_]*(?:year|condition|price|reference|ref)\s*:", re.I)
+_LIST_MARKER_RE = re.compile(r"^[\W_]*\d{1,2}(?:[.)]\s*|\t\s*|\s+)(?=\S)")
+
+
+def _each_ref_line_priced_below(lines: list[str], ref_lines: dict) -> bool:
+    """Block format, one block per piece: two or more reference lines without a price, each followed by its
+    own price line before the next reference line ('999999GV Blue' / 'NEW N10/21' / 'HKD 117,100' /
+    '999999GV Black' / 'NEW N9/2016' / 'HKD 80,100'). Each block is its own offer, also when the blocks share
+    one reference (Dec 17: two dials of one reference became one offer, month of one, year of the other)."""
+    idx = sorted(ref_lines)
+    if len(idx) < 2 or any(_line_has_price(lines[i]) for i in idx):
+        return False
+    if any(_FORM_FIELD_RE.match(l) for l in lines):
+        return False      # a form ('Year: 2024' / 'Price: €89,100') and the dealer's own words below: one piece
+    ends = idx[1:] + [len(lines)]
+    return all(any(_line_has_price(lines[j]) for j in range(a + 1, b)) for a, b in zip(idx, ends))
+
+
+def _unknown_watch_name_line(line: str) -> bool:
+    """'3	999999 Green Roman Oys', 'XY1234AB titanium': the name line of a watch the catalogue does not know (a
+    reference-like token or a bare reference number, behind an optional list number), no price, no date."""
+    rest = _LIST_MARKER_RE.sub("", line, count=1)
+    if _line_has_price(rest) or extract_year_from_line(rest) or extract_month_year_from_text(rest):
+        return False
+    text = _clean_text(rest)
+    return _has_reflike_token(rest) or bool(re.match(r"[\W_]*\d{5,8}[A-Za-z]{0,3}\s+[A-Za-z]{3,}", text))
+
+
 def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]:
     """Decide how a message splits into listings (§3).
 
@@ -4334,7 +4362,7 @@ def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]
         # a stock list of watches the catalogue knows none of ('Q9068671 fullset2023y HKD 41,700' x 50): one
         # row per line (not in database), never ONE row with the first line's price for the whole list
         return "list", [content]
-    if len(distinct) <= 1:
+    if len(distinct) <= 1 and not _each_ref_line_priced_below(lines, ref_lines):
         return "single", [own_listing_lines(content, watch_index)]
     if all(_line_has_price(lines[i]) for i in ref_lines):
         return "list", [content]
@@ -4352,9 +4380,23 @@ def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]
             blocks.append([line])
             continue
         if is_ref:
-            if cur_ref:
+            if cur_ref and not is_price and any(_line_has_price(l) for l in carry) \
+                    and _each_ref_line_priced_below(lines, ref_lines) \
+                    and any(_unknown_watch_name_line(l) for l in carry if not _line_has_price(l)):
+                blocks += [cur, carry]          # the same, between two known watches
+                cur, carry = [], []
+                cur_price = False
+            elif cur_ref:
                 blocks.append(cur)
                 cur, carry = carry, []
+                cur_price = False
+            elif cur_price and not is_price and _each_ref_line_priced_below(lines, ref_lines) \
+                    and any(_unknown_watch_name_line(l) for l in cur if not _line_has_price(l)):
+                # a whole block of a watch the catalogue does not know above the first known one ('3 999999 Green
+                # Oys' / 'USED 2012' / 'HKD 61,100'): its own listing, never the head of the next watch (Dec 17:
+                # the cut moved one block down, every watch got the year and price of the block above)
+                blocks.append(cur + carry)
+                cur, carry = [], []
                 cur_price = False
             else:
                 cur += carry

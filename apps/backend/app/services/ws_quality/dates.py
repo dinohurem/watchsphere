@@ -128,9 +128,9 @@ def _written_year(low: str) -> Optional[int]:
 
 
 # an arrival date ("🛬11/12", "✈️ 3/1", "arrive 11/12", "ETA 20.12") is the day the watch lands, never its
-# card date: "11/12" there is 11 December, not November 2012
+# card date: "11/12" there is 11 December, not November 2012. A departure ("🛫12-20") is a travel day too.
 _ARRIVAL_DATE_RE = re.compile(
-    r"(?:\U0001F6EC|\u2708\ufe0f?|(?<![a-z])(?:arriv\w*|eta|landing|landed)(?![a-z]))\s*[:\-]?\s*"
+    r"(?:\U0001F6EC|\U0001F6EB|\u2708\ufe0f?|(?<![a-z])(?:arriv\w*|eta|landing|landed)(?![a-z]))\s*[:\-]?\s*"
     r"(?:on\s+)?\d{1,2}\s*[/.\-]\s*\d{1,2}(?![\d/.\-])", re.I)
 
 
