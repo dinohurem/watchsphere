@@ -4322,6 +4322,26 @@ def _unknown_watch_name_line(line: str) -> bool:
     return _has_reflike_token(rest) or bool(re.match(r"[\W_]*\d{5,8}[A-Za-z]{0,3}\s+[A-Za-z]{3,}", text))
 
 
+def _unknown_block_above_one_watch(lines: list[str], ref_lines: dict) -> Optional[list[str]]:
+    """One known watch in block format below the whole block of a watch the catalogue does not know ('3 999999
+    White Roman Oys' / 'USED 2012' / 'HKD 61,100' / '4 116400GV Blue' / 'NEW N10/21' / 'HKD 117,100'): two
+    listings. The Dec 17 fix only cut this when two or more known blocks followed; with one, the message was
+    read as a single listing and the known watch took the year and price of the block above (Dec 19 audit:
+    116400GV Blue stored 2012, its own block says N10/21)."""
+    idx = sorted(ref_lines)
+    if len(idx) != 1:
+        return None
+    r = idx[0]
+    if _line_has_price(lines[r]) or not any(_line_has_price(l) for l in lines[r + 1:]):
+        return None
+    if any(_FORM_FIELD_RE.match(l) for l in lines):
+        return None
+    names = [k for k in range(r) if not _line_has_price(lines[k]) and _unknown_watch_name_line(lines[k])]
+    if not names or not any(_line_has_price(lines[k]) for k in range(names[0] + 1, r)):
+        return None
+    return ["\n".join(lines[:r]), "\n".join(lines[r:])]
+
+
 def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]:
     """Decide how a message splits into listings (§3).
 
@@ -4365,6 +4385,9 @@ def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]
         # row per line (not in database), never ONE row with the first line's price for the whole list
         return "list", [content]
     if len(distinct) <= 1 and not _each_ref_line_priced_below(lines, ref_lines):
+        cut = _unknown_block_above_one_watch(lines, ref_lines)
+        if cut:
+            return "blocks", cut
         return "single", [own_listing_lines(content, watch_index)]
     if all(_line_has_price(lines[i]) for i in ref_lines):
         return "list", [content]

@@ -72,6 +72,9 @@ _DEDUCT = re.compile(r"(?<![\w.,/])-\s*(\d{1,2}(?:\.\d)?)(?![\d.,%/])|(?<![\d.,]
 # "21yHK$226,800": the year glued to the currency that follows it
 _YEAR2_Y = re.compile(r"(?<![\d.])(?<!\d,)(\d{2})\s*-?\s*(?:[yY](?:[eE][aA][rR]|[rR][sS]?)?)"
                       r"(?:(?![a-zA-Z])|(?=(?:hk\$|us\$|hkd|usdt|usd|eur|aed|chf|sgd|gbp)(?![a-z])))", re.I)
+# "🏷05-25", "card 11-24": month and two-digit year with a hyphen, as the parser reads them (dates._MM_YY_DASH_RE:
+# years 22-27 only, so "5000-0240" or a "12-20" departure date is no year)
+_MM_YY_DASH = re.compile(r"(?<![0-9A-Za-z/.\-])(?:0?[1-9]|1[0-2])-(2[2-7])(?:y|yr|year|new|nos|used|fs)?(?![0-9A-Za-z\-])", re.I)
 # "2025.2", "2024.12": year and month with a dot (not "2025.5k", a price)
 _YEAR_DOT_MONTH = re.compile(r"(?<![\d.,])((?:19|20)\d{2})\.(1[0-2]|0?[1-9])(?!\d)(?!\s*[kKmM](?![a-zA-Z]))")
 # "Sep-25", "Aug 2025"
@@ -87,7 +90,7 @@ _YY_NMONTH = re.compile(r"(?<![0-9A-Za-z.,/\-])(2[3-7])[nNwW](1[0-2]|0?[1-9])(?!
 _YEAR_APOS = re.compile(r"['’](\d{2})(?!\d)")
 # the year part must not be a price: "N6 / 84k N5" is two offers, not June 1984
 _MONTH_YEAR = re.compile(r"(?<![\w/.,])(?:[nNwW]\s*)?(1[0-2]|0?[1-9])\s*/\s*(\d{4}|\d{2})(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
-_NMONTH = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d/])")
+_NMONTH = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d/])(?![A-Za-z]{1,4}\d{3})")
 _PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
 _LINKS = re.compile(r"^\s*-?\s*links?\b", re.I)
 _REMARK_PCT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%\s*retail", re.I)
@@ -168,6 +171,8 @@ def written_years(line: str) -> set[int]:
         years.add(int(y) if len(y) == 4 else expand_year(int(y)))
     for m in _YEAR_DOT_MONTH.finditer(line or ""):
         years.add(int(m.group(1)))
+    for m in _MM_YY_DASH.finditer(line or ""):
+        years.add(2000 + int(m.group(1)))
     for m in _MONTH_NAME_YEAR.finditer(line or ""):
         y = m.group(1)
         years.add(int(y) if len(y) == 4 else expand_year(int(y)))
@@ -267,6 +272,21 @@ def own_lines(order: dict, lines: list[str]) -> list[int]:
 # --------------------------------------------------------------------------- #
 # Findings
 
+CONTEXT_LINES = 8
+
+
+def _context(text: str, line: str, around: int = CONTEXT_LINES) -> str:
+    """Up to ``around`` lines above and below the finding's line in its dealer message (the whole message when
+    the line is not found), capped at 1,500 characters."""
+    lines = text.split("\n")
+    key = (line or "").strip()
+    at = next((i for i, ln in enumerate(lines) if key and ln.strip() == key), None)
+    if at is None:
+        at = next((i for i, ln in enumerate(lines) if key and key[:40] in ln), None)
+    part = lines if at is None else lines[max(0, at - around): at + around + 1]
+    return "\n".join(part)[:1500]
+
+
 def _finding(code: str, order: dict, why: str, line: str) -> dict[str, Any]:
     cond = order.get("condition")
     return {
@@ -283,6 +303,9 @@ def _finding(code: str, order: dict, why: str, line: str) -> dict[str, Any]:
         "condition": cond if isinstance(cond, str) or cond is None else str(cond),
         "remarks": order.get("remarks"),
         "why": why,
+        # the lines around it: the line alone does not show the layout a fix has to be written against (Dec 19:
+        # the Dec 17 block-list fix was tested on a hand-made message with two known blocks, the real one had one)
+        "context": _context(order.get("source_text") or "", line),
         # read by an older parser: the offer's next repost reads it again (pipeline._refresh_reposts)
         "stale": order.get("parser_rev") != PARSER_REV,
     }
@@ -667,7 +690,7 @@ _YEAR_SLASH_MONTH = re.compile(r"(?<![\d.,/])(?:19|20)\d{2}\s*[/.\-]\s*(1[0-2]|0
 
 
 # "W10/W11", "N1/N10" (alternatives), but not "N8/26" (month/year, read by _MONTH_YEAR) or "N6/84k" (month/price)
-_NMONTH_LIST = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d])(?!\s*/\s*\d{1,4}(?![\d]|\s*[kKmM]))")
+_NMONTH_LIST = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d])(?![A-Za-z]{1,4}\d{3})(?!\s*/\s*\d{1,4}(?![\d]|\s*[kKmM]))")
 _MONTH_DASH_YEAR = re.compile(r"(?<![\d/.,-])(1[0-2]|0?[1-9])\s*-\s*(?:19|20)\d{2}(?!\d)")
 
 
@@ -856,7 +879,7 @@ def check_currency(order: dict, text: str, lines: list[str]) -> list[dict]:
     return []
 
 
-_LIKE_NEW = re.compile(r"(?:like|almost|nearly|as|looks?|99\s?%|98\s?%|95\s?%|mint)[\s-]*(?:new|brand\s*new)\b|\bnew\s*(?:condition|like|\d{2}\s?%)|\d{2}\s?%\s*_?new\b|\bnew\s*without\s*tags?", re.I)
+_LIKE_NEW = re.compile(r"(?:like|almost|nearly|as|looks?|99\s?%|98\s?%|95\s?%|mint)[\s-]*(?:new|brand\s*new)(?![A-Za-z])|\bnew\s*(?:condition|like|\d{2}\s?%)|\d{2}\s?%\s*_?new\b|\bnew\s*without\s*tags?", re.I)
 _NEW_WORD = re.compile(
     r"(?<![A-Za-z])(?:brand\s*new|bnib|unworn|nos|new)(?![A-Za-z])"
     r"(?!\s*(?:york|paper|box|dial|strap|bracelet|card|style|model|version|gen|generation|batch|clasp|hands?|bezel|case|link|"
