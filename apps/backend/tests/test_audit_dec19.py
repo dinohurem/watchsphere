@@ -1,0 +1,91 @@
+"""Parser audit of 19 Dec 2026: an unknown watch's block above ONE known block (the Dec 17 fix only covered two
+or more), and three audit false alarms ('🏷05-25' card date, 'Like new2015', the 'W4' of a Cartier reference).
+
+Every line below is written by hand, none is a production row."""
+import asyncio
+import json
+
+import pytest
+
+from app.services import wtb_wts_service as svc
+from app.services.parser_audit import audit_order, written_months, written_years
+
+HK = "+852 5555 0100"
+
+
+def _w(ws_code, brand, reference, dial=""):
+    return json.dumps({"ws_code": ws_code, "brand": brand, "model": "", "reference": reference,
+                       "dial": dial, "bracelet": "", "aliases": [], "oem_references": [],
+                       "list_prices": {}, "status": "active", "cover_image": ""})
+
+
+CATALOG = "\n".join([
+    _w("126610LN", "Rolex", "126610LN"),
+    _w("116400GV Blue", "Rolex", "116400GV", "Blue"),
+    _w("126528LN", "Rolex", "126528LN"),
+])
+
+
+@pytest.fixture(autouse=True)
+def _no_ai(monkeypatch):
+    async def none(*a, **k):
+        return []
+    monkeypatch.setattr(svc, "batch_ai_match", none)
+    monkeypatch.setattr(svc, "batch_ai_verify", none)
+
+    async def peers(ws_codes, rates):
+        return {}
+    monkeypatch.setattr(svc, "_load_app_peers", peers)
+
+
+def _rows(text):
+    txt = f"[19.12.26, 10:00:00] {HK}: {text}\n"
+    out = asyncio.run(svc.process_generation(txt_content=txt, mode="WTS", ref_month=12, ref_year=2026,
+                                             group_name="Test group", jsonl_content=CATALOG))["rows"]
+    return sorted((r.get("WS-Code") or "", r.get("Monat/Jahr"), r.get("Preis")) for rows in out.values() for r in rows)
+
+
+UNKNOWN = "999999 White Roman Oys\nUSED 2012\nHKD 61,100"
+BLUE = "116400GV Blue\nNEW N10/21\nHKD 117,100"
+
+
+@pytest.mark.parametrize("sep", [" ", "\t", ". "])
+def test_an_unknown_block_above_one_known_block(sep):
+    rows = _rows(f"3{sep}{UNKNOWN}\n4{sep}{BLUE}")
+    assert rows == [("", "2012", "61,100 HKD"), ("116400GV Blue", "10/21", "117,100 HKD")]
+
+
+def test_one_known_block_alone_is_unchanged():
+    assert _rows(BLUE) == [("116400GV Blue", "10/21", "117,100 HKD")]
+
+
+def test_a_known_watch_with_its_price_above_is_still_one_offer():
+    # no unknown watch name above: nothing to cut off
+    assert _rows("HKD 95,100\n126610LN\nUSED 2019") == [("126610LN", "2019", "95,100 HKD")]
+
+
+def _audit(**order):
+    return [f["code"] for f in audit_order({"_id": "x", "order_type": "sell", **order})]
+
+
+def test_audit_reads_a_card_date_with_a_hyphen():
+    assert written_years("126528 Le Mans FS🏷05-25 $1.5m") == {2025}
+    assert written_years("5000-0240-O52A hkd 107,500") == set()
+    assert _audit(ws_code="126528LN", reference="126528LN", source_text="126528 Le Mans FS🏷05-25 $1.5m",
+                  year=2025, watch_month=5, price=1500000, currency="USD") == []
+
+
+def test_audit_like_new_glued_to_the_year_is_used():
+    line = "Like new2015 Fullset rm61-01 black ceramic white road 1670000hkd/213000u"
+    assert "CONDITION_CONTRADICTS_LINE" not in _audit(ws_code="RM61-01 Black Ceramic", reference="RM61-01",
+                                                      source_text=line, year=2015, price=1670000,
+                                                      currency="HKD", condition="Used")
+    # a bare "new2023" still contradicts a Used offer
+    assert "CONDITION_CONTRADICTS_LINE" in _audit(ws_code="RM61-01 Black Ceramic", reference="RM61-01",
+                                                  source_text="new2023 rm61-01 1670000hkd", year=2023,
+                                                  price=1670000, currency="HKD", condition="Used")
+
+
+def test_audit_a_reference_starting_with_w_digit_is_no_month():
+    assert written_months("W4PN0018") == set()
+    assert written_months("W4 new") == {4}
