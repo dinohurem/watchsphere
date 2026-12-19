@@ -89,3 +89,19 @@ def test_audit_like_new_glued_to_the_year_is_used():
 def test_audit_a_reference_starting_with_w_digit_is_no_month():
     assert written_months("W4PN0018") == set()
     assert written_months("W4 new") == {4}
+
+
+def test_an_unknown_block_below_one_known_block():
+    # the mirror case: the known watch took the year and the condition of the block below
+    rows = _rows(f"4 {BLUE}\n5 {UNKNOWN}")
+    assert rows == [("", "2012", "61,100 HKD"), ("116400GV Blue", "10/21", "117,100 HKD")]
+
+
+def test_two_unknown_blocks_above_one_known_block():
+    rows = _rows(f"3 {UNKNOWN}\n4 888888 Green Oys\nNEW 2020\nHKD 70,000\n5 {BLUE}")
+    assert rows == [("", "2012", "61,100 HKD"), ("", "2020", "70,000 HKD"), ("116400GV Blue", "10/21", "117,100 HKD")]
+
+
+def test_a_trailing_line_stays_with_the_last_block():
+    rows = _rows(f"3 {UNKNOWN}\n4 {BLUE}\nDM for pics")
+    assert rows == [("", "2012", "61,100 HKD"), ("116400GV Blue", "10/21", "117,100 HKD")]

@@ -4323,11 +4323,15 @@ def _unknown_watch_name_line(line: str) -> bool:
 
 
 def _unknown_block_above_one_watch(lines: list[str], ref_lines: dict) -> Optional[list[str]]:
-    """One known watch in block format below the whole block of a watch the catalogue does not know ('3 999999
-    White Roman Oys' / 'USED 2012' / 'HKD 61,100' / '4 116400GV Blue' / 'NEW N10/21' / 'HKD 117,100'): two
-    listings. The Dec 17 fix only cut this when two or more known blocks followed; with one, the message was
-    read as a single listing and the known watch took the year and price of the block above (Dec 19 audit:
-    116400GV Blue stored 2012, its own block says N10/21)."""
+    """One known watch in block format next to whole blocks of watches the catalogue does not know ('3 999999
+    White Roman Oys' / 'USED 2012' / 'HKD 61,100' / '4 116400GV Blue' / 'NEW N10/21' / 'HKD 117,100'): one
+    listing per block. The Dec 17 fix only cut this when two or more known blocks followed; with one, the
+    message was read as a single listing and the known watch took the year, price or condition of an unknown
+    block above or below it (Dec 19 audit: 116400GV Blue stored 2012, its own block says N10/21).
+
+    A block starts at the known reference line or at an unknown watch's name line, once the block before it
+    has its price. Lines above the first block (a 'Stock list' header) go with it; a trailing piece without a
+    price stays with the block above."""
     idx = sorted(ref_lines)
     if len(idx) != 1:
         return None
@@ -4336,10 +4340,23 @@ def _unknown_block_above_one_watch(lines: list[str], ref_lines: dict) -> Optiona
         return None
     if any(_FORM_FIELD_RE.match(l) for l in lines):
         return None
-    names = [k for k in range(r) if not _line_has_price(lines[k]) and _unknown_watch_name_line(lines[k])]
-    if not names or not any(_line_has_price(lines[k]) for k in range(names[0] + 1, r)):
+    starts: list[int] = []
+    priced = False
+    for k, line in enumerate(lines):
+        has_price = _line_has_price(line)
+        if (k == r or (not has_price and _unknown_watch_name_line(line))) and (not starts or priced):
+            starts.append(k)
+            priced = False
+        if has_price:
+            priced = True
+    if r not in starts or len(starts) < 2:
         return None
-    return ["\n".join(lines[:r]), "\n".join(lines[r:])]
+    blocks = [lines[a:b] for a, b in zip([0] + starts[1:], starts[1:] + [len(lines)])]
+    if not any(_line_has_price(l) for l in blocks[-1]):
+        blocks[-2:] = [blocks[-2] + blocks[-1]]
+    if len(blocks) < 2:
+        return None
+    return ["\n".join(b) for b in blocks]
 
 
 def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]:
