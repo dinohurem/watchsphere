@@ -105,3 +105,12 @@ def test_two_unknown_blocks_above_one_known_block():
 def test_a_trailing_line_stays_with_the_last_block():
     rows = _rows(f"3 {UNKNOWN}\n4 {BLUE}\nDM for pics")
     assert rows == [("", "2012", "61,100 HKD"), ("116400GV Blue", "10/21", "117,100 HKD")]
+
+
+def test_audit_a_usdt_price_is_no_watch_line():
+    # Dec 20: '500Ku' (500k USDT) was read as a reference, so the 5980's own year line counted as another watch's
+    from app.services.parser_audit import watch_tokens
+    assert watch_tokens("2022, pre-owned 500Ku") == []
+    assert watch_tokens("nos 1.05musdt") == []
+    assert _audit(ws_code="5980/1400G", reference="5980/1400G", source_text="Patek Philippe 5980/1400G\n2022, pre-owned 500Ku",
+                  year=2022, price=500000, currency="USD") == []
