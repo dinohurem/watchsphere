@@ -198,9 +198,9 @@ _NOT_REF = re.compile(
     r"|(?:19|20)\d{2}[./-][nNwW]?\d{1,2}[yY]?|\d{1,2}[./-](?:19|20)\d{2}[yY]?)$")
 
 
-# '250k', 'hkd250k', '1.86m', '570000usdt', 'hkd2.018M': a price, never a reference
+# '250k', 'hkd250k', '1.86m', '570000usdt', 'hkd2.018M', '500Ku', '1.05musdt', '265000u': a price, never a reference
 _PRICE_TOKEN = re.compile(
-    r"^(?:(?:hk\$|hkd|usdt|usd|eur|aed|chf|gbp|cny|rmb)\d[\d.]*[kKmM]{0,2}|\d[\d.]*[kKmM]{1,2}|\d[\d.]*(?:hkd|usdt|usd|eur|aed|chf|gbp))$",
+    r"^(?:(?:hk\$|hkd|usdt|usd|eur|aed|chf|gbp|cny|rmb)\d[\d.]*[kKmM]{0,2}|\d[\d.]*[kKmM]{1,2}(?:usdt|usd|u|hkd)?|\d[\d.]*(?:hkd|usdt|usd|eur|aed|chf|gbp|u))$",
     re.I)
 
 
