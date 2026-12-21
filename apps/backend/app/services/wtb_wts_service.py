@@ -23,7 +23,7 @@ from app.services import remark_rules
 from app.services.ws_quality.classify import WTB_WORDS, is_advert, split_sections
 from app.services.ws_quality.dates import DateRead, expand_year, format_month_year, read_date
 from app.services.ws_quality.discount import find_discount, lone_discount
-from app.services.ws_quality.evidence import names_watch, watch_forms
+from app.services.ws_quality.evidence import currency_guessed, names_watch, watch_forms
 from app.services.ws_quality.normalize import clean as _ws_clean
 from app.services.ws_quality.prices import _dollar_currency, mask_references, message_currency, parse_price
 from app.services.ws_quality.wtb import parse_wtb_line
@@ -5665,9 +5665,11 @@ async def _load_app_peers(ws_codes: list[str], rates: dict) -> dict[str, list[tu
             {"ws_code": {"$in": ws_codes}, "order_type": "sell", "status": "active",
              "price": {"$gt": 0}, "excluded_from_median": {"$ne": True}},
             {"ws_code": 1, "condition": 1, "year": 1, "price": 1, "currency": 1,
-             "whatsapp_phone": 1, "user_id": 1},
+             "whatsapp_phone": 1, "user_id": 1, "source_text": 1},
         )
         async for d in cursor:
+            if currency_guessed(d.get("source_text"), d.get("currency"), d.get("whatsapp_phone")):
+                continue  # a guessed currency is no basis for switching another price's currency
             hkd = fx_service.convert(d.get("price"), (d.get("currency") or "USD").upper(), "HKD", rates)
             dealer = (d.get("whatsapp_phone") or d.get("user_id") or "").strip()
             if hkd and dealer:

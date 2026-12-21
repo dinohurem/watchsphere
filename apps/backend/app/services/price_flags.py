@@ -44,6 +44,7 @@ from pymongo import UpdateOne
 from app.models.order import Order, OrderStatus, OrderType
 from app.services import fx
 from app.services import market_stats as ms
+from app.services.ws_quality.evidence import currency_guessed
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +238,8 @@ async def _active_pools(ws_codes: Iterable[str], rates: dict) -> Dict[str, List[
             SCAN_PROJECTION,
         )
         async for d in cur:
+            if currency_guessed(d.get("source_text"), d.get("currency"), d.get("whatsapp_phone")):
+                continue  # a currency the dealer never wrote must not hold correct offers as 'wrong currency'
             l = ms.listing_from_order(d, rates)
             out.setdefault(l.ws_code, []).append(l)
     return out

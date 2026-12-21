@@ -27,6 +27,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from app.services.ws_quality import guard as _guard
 from app.services.ws_quality.dates import expand_year
+from app.services.ws_quality.evidence import currency_guessed as _currency_guessed
 from app.services.ws_quality import lifecycle as _lifecycle
 
 logger = logging.getLogger(__name__)
@@ -324,6 +325,9 @@ def reference_prices(orders: Iterable[Any]) -> Dict[str, Tuple[float, int]]:
     for o in orders:
         if getattr(o.order_type, "value", o.order_type) != "sell" or not o.usd_price or not o.ws_code:
             continue
+        if _currency_guessed(getattr(o, "source_text", None), getattr(o, "currency", None),
+                             getattr(o, "whatsapp_phone", None)):
+            continue  # its USD value rests on a currency the dealer never wrote
         dealer = (o.whatsapp_phone or o.user_id or "").strip()
         code = o.ws_code.strip().upper()
         ts = o.created_at or datetime.min

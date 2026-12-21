@@ -55,8 +55,9 @@ _MM_YY_RE = re.compile(r"(?<![0-9a-z/.,\-])(?<![0-9][/.\-]\s)(0?[1-9]|1[0-2])\s?
 # 09-26, 07-26 (hyphen: only a plausible card year, so that "5-10" or "12-14" stay what they are)
 _MM_YY_DASH_RE = re.compile(r"(?<![0-9a-z/.\-])(0?[1-9]|1[0-2])-(2[2-7])(?:y|yr|year|new|nos|used|fs)?(?![0-9a-z\-])")
 # written years: 2013used, 2021New, 50TH2022, 2022yaer, 2021yr, 2026Y. Not the digits of a TAG Heuer
-# style reference: "CAZ2012.BA0876 26y" is from 2026.
-_YEAR4_RE = re.compile(r"(?<![0-9])(" + _YEAR4 + r")(?![0-9])(?!\.[a-z]{2}\d)")
+# style reference: "CAZ2012.BA0876 26y" is from 2026; nor those of an Audemars Piguet one:
+# "26238ST.OO.2000ST.01 blue 2024y" is from 2024, not 2000.
+_YEAR4_RE = re.compile(r"(?<![0-9])(" + _YEAR4 + r")(?![0-9])(?!\.[a-z]{2}\d)(?![a-z]{2}\.\d)")
 # vintage years: "3970EJ 1996", "1994y", "1992 full set" (not glued to a word: "w1990" is no year)
 _YEAR19_RE = re.compile(r"(?<![0-9a-z])(19[6-9]\d)(?=(?:y|yr|yrs|year|years)(?![a-z])|[^0-9a-z]|$)")
 # 22Y, 25y, Di25y, 21yr; the digits must not belong to a longer number or a date
@@ -141,6 +142,11 @@ def strip_arrival_dates(text: str) -> str:
 _COND_SLASH_YY_RE = re.compile(r"(?<![a-z])(new|nos|unworn)\s*/\s*(2\d)(?![0-9a-z/.,])")
 
 
+# a dotted reference with letters in it (Hublot "581.NE.2010.RW.1204", AP "26238ST.OO.2000ST.01")
+_DOTTED_REF_RE = re.compile(r"(?<![0-9a-z.])(?=[0-9a-z.]*[a-z])(?=[0-9a-z.]*[0-9])[0-9a-z]+(?:\.[0-9a-z]+){2,}(?![0-9a-z.])")
+_NEW_MONTH_RE = re.compile(r"(?<![a-z])new(?=(?:0?[1-9]|1[0-2])(?![0-9]))")
+
+
 def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
     """Year and month of a line (prices already masked by the caller)."""
     low = _UNTIL_DATE_RE.sub(" ", strip_arrival_dates(text).lower())
@@ -148,7 +154,10 @@ def read_date(text: str, ref_month: int = 12, ref_year: int = 2099) -> DateRead:
     low = _LABELLED_DATE_RE.sub(lambda m: f" {int(m.group(1))}/{m.group(2)} ", low)
     # "New/26", "NOS/25": the condition and the two-digit year of the card
     low = _COND_SLASH_YY_RE.sub(lambda m: f"{m.group(1)} 20{m.group(2)} ", low)
+    # "new10": the N-month spelled out ("N10", new from October)
+    low = _NEW_MONTH_RE.sub("n", low)
     low = _FULL_DATE_RE.sub(" ", low)       # a post date ("02/12/2026", "02/ 12 / 2026") is no card date
+    low = _DOTTED_REF_RE.sub(" ", low)      # "581.NE.2010.RW.1204 12/2026": the 2010 is the reference's
     month: Optional[int] = None
     kind: Optional[str] = None
     comp_year: Optional[int] = None

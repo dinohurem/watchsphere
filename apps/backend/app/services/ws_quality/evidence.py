@@ -162,3 +162,17 @@ _CURS = [("USD", r"usdt|usd|us\$|(?<=\d)k?\s?u(?![a-z])"), ("HKD", r"hkd|hk\$|(?
 def currencies_in(text: str) -> Set[str]:
     t = clean(text)
     return {c for c, p in _CURS if re.search(p, t, re.I)}
+
+
+def currency_guessed(text: Optional[str], currency: Optional[str], phone: Optional[str]) -> bool:
+    """The stored currency of an offer is a guess the dealer never wrote: no currency word stands in its
+    text and it is not the sender's home currency either (a bare 'N10 199K' from a Hong Kong number kept
+    as USD because the app median said so). Such an offer is no evidence for the currency of another
+    one: Dec 2026, a few misread offers made the median, the median switched every new bare price to
+    USD, and each switched offer kept the median there (about 130 live offers at 7.8x their price).
+    Offers without a dealer text (made in the app) and those with no phone are never guesses."""
+    if not (text or "").strip() or not currency or not phone or currencies_in(text):
+        return False
+    from app.services.wtb_wts_service import _default_currency_for_country, get_country_from_phone
+
+    return currency.upper() != _default_currency_for_country(get_country_from_phone(phone))
