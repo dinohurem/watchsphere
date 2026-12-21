@@ -1268,6 +1268,12 @@ def _is_non_ref_token(token: str, following: str = "") -> bool:
 from app.services.ws_quality.dates import _FULL_DATE_RE as _POST_DATE_RE  # noqa: E402
 
 
+# A list number in front of the watch: '6. ', '6) ', '6⃣ ' / '6 ⃣ ' (keycap emoji after cleaning), '12 '. Only when
+# a reference-like token follows, so '5.5k' or '2 pcs' stay. Dec 21 audit: '6⃣ 126500 White 2024' had no reference
+# (the line was dropped or took the year of the line above) and '12. 126500' read the reference '12'.
+_LIST_NUMBER_RE = re.compile(r"^\d{1,2}\s*(?:[.)]|\ufe0f?\u20e3)?\s+(?=[A-Za-z]{0,4}[\s\-]?\d{3})")
+
+
 def _extract_ref_from_line(line: str) -> Optional[str]:
     """Extract the reference/model number from a watch line.
     Strips emoji, leading list symbols (→ ▶ • - * |) and condition/status words,
@@ -1281,6 +1287,7 @@ def _extract_ref_from_line(line: str) -> Optional[str]:
     if not cleaned:
         return None
     cleaned = _LEADING_SYMBOLS_RE.sub('', cleaned)
+    cleaned = _LIST_NUMBER_RE.sub('', cleaned, count=1)
     cleaned = re.sub(
         r'^(?:used|new|unworn|like\s*new|brand\s*new|bnib|nos|fresh|polished)\s+',
         '', cleaned, flags=re.IGNORECASE

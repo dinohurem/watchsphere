@@ -1031,7 +1031,21 @@ def email_lines(result: dict[str, Any], per_code: int = 3) -> list[str]:
         for ex in result["examples"].get(code, [])[:per_code]:
             mark = " [old parser]" if ex.get("stale") else ""
             lines.append(f"    {ex.get('ws_code')} | {ex.get('dealer')} | {ex.get('line')} | {ex.get('why')}{mark}")
+            lines.extend(f"        › {cl}" for cl in email_context(ex.get("context") or "", ex.get("line") or ""))
     return lines
+
+
+def email_context(context: str, line: str, around: int = 3) -> list[str]:
+    """The finding's own line and up to ``around`` lines above and below it, for the email: a forwarded email
+    then shows the message layout a fix has to handle (Dec 21: the line alone could not be reproduced)."""
+    rows = [r for r in context.split("\n") if r.strip()]
+    if len(rows) < 2:
+        return []
+    key = line.strip()
+    at = next((i for i, r in enumerate(rows) if key and r.strip() == key), None)
+    if at is None:
+        at = next((i for i, r in enumerate(rows) if key and key[:40] in r), 0)
+    return [r.strip()[:120] for r in rows[max(0, at - around): at + around + 1]]
 
 
 async def send_email(result: dict[str, Any]) -> int:
