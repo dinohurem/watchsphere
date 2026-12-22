@@ -738,7 +738,8 @@ def check_year_block(order: dict, text: str, lines: list[str]) -> list[dict]:
     shown = lines[own[0]].strip()
     if _has_year(year, own_text) or _has_year(year, neutral_text):
         return []
-    own_years = written_years(own_text)
+    # "12/28🇭🇰" under "Incoming stock": the day it arrives, a card year is never in the future
+    own_years = {y for y in written_years(own_text) if y <= _ref_year(order)}
     if own_years:
         return [_finding("YEAR_NOT_IN_LINE", order, f"offer year {year}, the line says {sorted(own_years)}", shown)]
     # no year on the own block: a month (N11) or a "new" piece takes the current or last year, not the neighbour's
@@ -833,7 +834,7 @@ def magnitude_error(price: float, text: str) -> Optional[tuple[float, float]]:
 
 
 _CURRENCY_FAMILIES = (
-    ("HKD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:hkd|hk\$)|(?<=\d)\s?hk(?![a-z$])|港币|港幣", re.I)),
+    ("HKD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:hkd|hk\$)|hk\$(?=\s?\d)|(?<=\d)\s?hk(?![a-z$])|港币|港幣", re.I)),
     ("USD", re.compile(r"(?:(?<![a-z])|(?<=\d[kKmM]))(?:usdt?|us\$|u\$d|u\.s\.d)(?![a-z])|(?<![A-Za-z0-9\-/.])\d[\d,.]*[kKmM]?\s?u(?![A-Za-z0-9/-])|(?<=/)\d[\d,.]{3,}[kKmM]?\s?u(?![A-Za-z0-9/-])|美金|美元", re.I)),
     ("EUR", re.compile(r"(?<![a-z])euros?(?![a-z])|(?<![a-z])eur(?![a-z])|€", re.I)),
     ("AED", re.compile(r"(?<![a-z])aed(?![a-z])", re.I)),
