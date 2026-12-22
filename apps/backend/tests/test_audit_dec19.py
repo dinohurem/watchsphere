@@ -23,6 +23,7 @@ CATALOG = "\n".join([
     _w("126610LN", "Rolex", "126610LN"),
     _w("116400GV Blue", "Rolex", "116400GV", "Blue"),
     _w("126528LN", "Rolex", "126528LN"),
+    _w("126500LN White", "Rolex", "126500LN", "White"),
 ])
 
 
@@ -114,3 +115,27 @@ def test_audit_a_usdt_price_is_no_watch_line():
     assert watch_tokens("nos 1.05musdt") == []
     assert _audit(ws_code="5980/1400G", reference="5980/1400G", source_text="Patek Philippe 5980/1400G\n2022, pre-owned 500Ku",
                   year=2022, price=500000, currency="USD") == []
+
+
+@pytest.mark.parametrize("marker", ["6⃣ ", "6️⃣ ", "6. ", "6) ", "12. "])
+def test_a_numbered_list_line_keeps_its_own_reference_and_year(marker):
+    # Dec 21: '6⃣ 126500 White 2024' had no reference: the line was dropped or took the year of the line above
+    first = marker.replace("6", "5").replace("12", "11")
+    rows = _rows(f"{first}126610LN 2017 Used Full set HKD 120k\n{marker}126500 White 2024 Used No Box HKD 250k")
+    assert ("126610LN", "2017", "120,000 HKD") in rows
+    assert any(r[1] == "2024" and r[2] == "250,000 HKD" for r in rows), rows
+
+
+def test_a_list_number_is_not_stripped_before_a_price_or_a_count():
+    assert svc._extract_ref_from_line("5.5k 126500") is None
+    assert svc._extract_ref_from_line("2 pcs 126500") is None
+    assert svc._extract_ref_from_line("12. 126500") == "126500"
+
+
+def test_the_email_shows_the_lines_around_a_finding():
+    from app.services.parser_audit import email_lines
+    ex = {"ws_code": "126500LN White", "dealer": "+852", "line": "6⃣ 126500 White 2024", "why": "x", "stale": False,
+          "context": "1⃣ 116500LN 2019\n5⃣ 126610LV 2017\n6⃣ 126500 White 2024\n7⃣ 5711/1A 2021"}
+    out = email_lines({"checked": 1, "hours": 24, "counts": {"YEAR_NOT_IN_LINE": 1}, "total_findings": 1,
+                       "examples": {"YEAR_NOT_IN_LINE": [ex]}})
+    assert "        › 5⃣ 126610LV 2017" in out and "        › 7⃣ 5711/1A 2021" in out
