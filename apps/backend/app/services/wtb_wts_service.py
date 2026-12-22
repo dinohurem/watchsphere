@@ -264,6 +264,7 @@ BRAND_ALIASES = {
     "richard miller": "Richard Mille",
     "fpj": "F.P. Journe",
     "f.p. journe": "F.P. Journe",
+    "f.p.journe": "F.P. Journe",
     "fp journe": "F.P. Journe",
     "rolex": "Rolex",
     "omega": "Omega",
@@ -1063,6 +1064,9 @@ async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
 
 
 # Dealer typos of currency codes → canonical code (generator spec §4).
+# 'Full Link,OHK$1007000 USDT 129000': a stray letter glued to 'HK$' hid it, so the USDT behind the amount became
+# its currency (1,007,000 USD, Dec 22 audit)
+_GLUED_HKD_SIGN_RE = re.compile(r'(?<![a-z])[a-z]hk\$(?=\s?\d)', re.IGNORECASE)
 _CURRENCY_TYPO_RE = re.compile(r'(?<![a-z])(?:hkld|khd|hkdd|hkkd|h\s+kd)(?![a-z])', re.IGNORECASE)
 # "HKD//390k", "usdt : 35k" → "HKD 390k", "usdt 35k"
 _CURRENCY_SEP_RE = re.compile(
@@ -1080,6 +1084,7 @@ def _normalize_price_text(text: str) -> str:
     text = text.replace('💲', '$').replace('：', ':').replace('＄', '$')
     text = _SG_USD_PREFIX_RE.sub(lambda m: 'sgd ' if m.group(1).lower().startswith('s') else 'usd ', text)
     text = _CURRENCY_TYPO_RE.sub('hkd', text)
+    text = _GLUED_HKD_SIGN_RE.sub(' HK$', text)
     text = _CURRENCY_SEP_RE.sub(lambda m: m.group(1) + ' ', text)
     # '$107,100HKDHKD': a currency code typed twice is one currency (Dec 16: the doubled code hid the '500'
     # and the price was read as 107,000)
@@ -4366,6 +4371,60 @@ def _unknown_block_above_one_watch(lines: list[str], ref_lines: dict) -> Optiona
     return ["\n".join(b) for b in blocks]
 
 
+_HEADER_WORDS = frozenset(
+    "stock ready list price prices used unworn worn full sets available collection watch watches hong kong dubai "
+    "incoming arrival arrivals today offer offers sale sell selling only brand fresh update updated best deal deals "
+    "with from this week special stickers sticker complete papers located shipping cash usdt".split())
+
+
+def _named_price_blocks(lines: list[str], ref_lines: dict, watch_index: dict) -> Optional[list[str]]:
+    """Block list whose watches are written by name: 'F.P.Journe Elegante Titalyt 48mm Black' / 'N12-2026' /
+    'USDT198k' / 'F.P.Journe LineSport Yellow' / '2022y Used' / 'HKD1.62m'. The other splitters look for catalogue
+    references, so such a message was one listing with the price of one watch and the year of another (Dec 22
+    audit: the Elegante stored at the LineSport's HKD 1.62m).
+
+    Strict: a name line without a price starts a block, every block has exactly one price line and that line names
+    no watch. Two or more blocks, else None and the message is split as before."""
+    if any(_FORM_FIELD_RE.match(l) for l in lines):
+        return None
+
+    def is_name(i: int, line: str) -> bool:
+        if extract_year_from_line(line) or extract_month_year_from_text(line):
+            return False
+        if i in ref_lines or _unknown_watch_name_line(line):
+            return True
+        brand = detect_brand_from_content(line)
+        if not brand:
+            return False
+        # 'F.P.Journe LineSport Yellow' names a model, 'PATEK PHILIPPE' / 'Rolex ready stock' is a header
+        known = set(re.findall(r"[a-z]{4,}", brand.lower())) | _HEADER_WORDS
+        return any(w not in known for w in re.findall(r"[a-z]{4,}", _clean_text(line).lower()))
+
+    head: list[str] = []
+    blocks: list[list[str]] = []
+    prices = 0
+    for i, line in enumerate(lines):
+        if _line_has_price(line):
+            if not blocks or prices or i in ref_lines or _has_reflike_token(line) or detect_brand_from_content(line):
+                return None
+            blocks[-1].append(line)
+            prices = 1
+        elif is_name(i, line):
+            if blocks and not prices:
+                return None
+            blocks.append([line])
+            prices = 0
+        elif blocks:
+            if detect_brand_header(line) or _is_condition_header(line, "WTS", watch_index) and prices:
+                return None      # a section header between two blocks: the other splitters know those
+            blocks[-1].append(line)
+        else:
+            head.append(line)
+    if len(blocks) < 2 or not prices:
+        return None
+    return ["\n".join(head + b) for b in blocks]
+
+
 def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]:
     """Decide how a message splits into listings (§3).
 
@@ -4400,6 +4459,9 @@ def _split_message_raw(content: str, watch_index: dict) -> tuple[str, list[str]]
     pairs = _watch_price_pairs(lines, ref_lines, watch_index)
     if pairs:
         return "blocks", pairs
+    named = _named_price_blocks(lines, ref_lines, watch_index)
+    if named:
+        return "blocks", named
     if len(distinct) == 1:
         segs = _same_watch_segments(lines, ref_lines, watch_index)
         if segs:
