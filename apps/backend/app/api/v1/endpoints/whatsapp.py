@@ -701,7 +701,7 @@ async def import_order_rows(
              "created_at": {"$gte": now - timedelta(days=lifecycle.REVIVE_WINDOW_DAYS)}},
         ]},
         {"status": 1, "ws_code": 1, "order_type": 1, "whatsapp_phone": 1, "user_name": 1, "user_id": 1,
-         "superseded_by": 1, "created_at": 1, "price": 1, "currency": 1, "usd_price": 1},
+         "superseded_by": 1, "created_at": 1, "price": 1, "currency": 1, "usd_price": 1, "source_text": 1},
     ).to_list(None)
     lite_docs.sort(key=lambda d: d["_id"])  # a stable stand-in for the order the old queries returned
     status_of = {d["_id"]: d.get("status") for d in lite_docs}
@@ -720,7 +720,7 @@ async def import_order_rows(
             existing_orders.append(full_by_id.get(d["_id"]) or SimpleNamespace(
                 id=d["_id"], order_type=SimpleNamespace(value=d.get("order_type")), ws_code=d.get("ws_code"), price=d.get("price"),
                 currency=d.get("currency"), usd_price=d.get("usd_price"), whatsapp_phone=d.get("whatsapp_phone"),
-                user_id=d.get("user_id"), created_at=d.get("created_at")))
+                user_id=d.get("user_id"), created_at=d.get("created_at"), source_text=d.get("source_text")))
     revivable = [full_by_id[i] for i in wanted_ids if status_of[i] == OrderStatus.EXPIRED.value]
     # Held offers (suspicious price, waiting on the Approval page): a repost refreshes them,
     # it must not create a second copy. They are no peers of anything (not in existing_orders).
