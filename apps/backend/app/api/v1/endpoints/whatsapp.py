@@ -424,6 +424,7 @@ def _apply_reading(order: Order, reading: dict, side: str, now: datetime) -> Non
     if reading.get("country_code"):
         order.country_code = reading["country_code"]
         order.country_name = _cdn(reading["country_code"]) or reading.get("country_name")
+    order.hand_edited_at = None
     order.created_at = posted
     order.updated_at = now
     order.last_seen_at = now

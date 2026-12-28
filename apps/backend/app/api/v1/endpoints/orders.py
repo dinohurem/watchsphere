@@ -1645,6 +1645,8 @@ async def update_order(
         order.usd_price = await fx_to_usd(order.price, order.currency)
 
     order.updated_at = datetime.utcnow()
+    if update_data.keys() & {"price", "currency", "year", "watch_month", "condition"}:
+        order.hand_edited_at = order.updated_at
     await order.save()
     await _refresh_stats(old_ws_code, order.ws_code)
 
@@ -2393,6 +2395,8 @@ async def admin_update_order(
         order.usd_price = await fx_to_usd(order.price, order.currency)
 
     order.updated_at = datetime.utcnow()
+    if update_data.keys() & {"price", "currency", "year", "watch_month", "condition"}:
+        order.hand_edited_at = order.updated_at
     await order.save()
     await _refresh_stats(old_ws_code, order.ws_code)
 

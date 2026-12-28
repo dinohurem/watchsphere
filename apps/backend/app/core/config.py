@@ -158,6 +158,11 @@ class Settings(BaseSettings):
     PARSER_AUDIT_ENABLED: bool = True
     PARSER_AUDIT_HOUR_UTC: int = 6
     PARSER_AUDIT_HOURS: float = 24
+    # After the audit: correct flagged offers when audit and current parser agree (app/services/audit_autofix.py)
+    #   off | dry_run (proposals in the audit email, nothing changes) | apply
+    PARSER_AUDIT_AUTOFIX_MODE: str = "dry_run"
+    # More corrections than this in one run: nothing is written, a person looks first
+    PARSER_AUDIT_AUTOFIX_MAX: int = 100
     # Uploaded exports and approval images go to Firebase Storage instead of MongoDB (the media
     # zips filled the 5 GB Atlas plan and paused processing). False keeps them in GridFS.
     PIPELINE_FILES_IN_FIREBASE: bool = True

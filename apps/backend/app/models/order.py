@@ -97,6 +97,9 @@ class Order(Document):
     # Parser revision that last read this offer's line (app/services/parser_rev.py); a repost of a line
     # read by an older revision is read again once
     parser_rev: Optional[str] = None
+    # A person changed price, date or condition; the automatic correction leaves the offer alone. Cleared when an
+    # import reads the dealer's line again (that overwrites the edit).
+    hand_edited_at: Optional[datetime] = None
     size: Optional[str] = None
     movement: Optional[str] = None
     case_material: Optional[str] = None
