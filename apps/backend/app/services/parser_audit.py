@@ -992,15 +992,21 @@ async def collect(since: datetime) -> tuple[list[dict], list[dict]]:
 
 async def run_audit(hours: float = 24, now: Optional[datetime] = None) -> dict[str, Any]:
     """Audit the offers of the last ``hours``. Read-only; returns the report as a dict."""
+    return (await _audit(hours, now))[0]
+
+
+async def _audit(hours: float, now: Optional[datetime]) -> tuple[dict[str, Any], list[dict]]:
+    """(report, all findings: the report keeps only some examples per code)."""
     now = now or datetime.utcnow()
     since = now - timedelta(hours=hours)
     window, peers = await collect(since)
     findings = audit_orders(window, peers)
     counts, examples = summarise(findings)
-    return {"run_at": now, "since": since, "hours": hours, "checked": len(window),
+    report = {"run_at": now, "since": since, "hours": hours, "checked": len(window),
             "total_findings": len(findings), "counts": counts, "examples": examples,
             "parser_rev": PARSER_REV, "stale_findings": sum(1 for f in findings if f.get("stale")),
             "stale_counts": summarise([f for f in findings if f.get("stale")], 0)[0]}
+    return report, findings
 
 
 async def store_report(result: dict[str, Any], trigger: str, emailed: int = 0):
@@ -1023,6 +1029,12 @@ def email_lines(result: dict[str, Any], per_code: int = 3) -> list[str]:
     if important_stale:
         lines.append(f"{important_stale} of the {important} are on offers read by an older parser version; "
                      "they are read again on their next repost. Marked [old parser] below.")
+    from app.services import audit_autofix
+
+    autofix = result.get("autofix") or {}
+    lines.extend(audit_autofix.email_lines(autofix))
+    fixed = {c["order_id"] for c in autofix.get("changes", [])}
+    fixed_mark = " [corrected]" if autofix.get("written") else " [would be corrected]"
     for code in CODES:
         n = result["counts"].get(code)
         if not n or code in LOW_PRIORITY:
@@ -1031,6 +1043,7 @@ def email_lines(result: dict[str, Any], per_code: int = 3) -> list[str]:
         lines.append(f"{code}: {n}" + (f" ({old} old parser)" if old else ""))
         for ex in result["examples"].get(code, [])[:per_code]:
             mark = " [old parser]" if ex.get("stale") else ""
+            mark += fixed_mark if ex.get("order_id") in fixed else ""
             lines.append(f"    {ex.get('ws_code')} | {ex.get('dealer')} | {ex.get('line')} | {ex.get('why')}{mark}")
             lines.extend(f"        › {cl}" for cl in email_context(ex.get("context") or "", ex.get("line") or ""))
     return lines
@@ -1098,7 +1111,15 @@ async def run_scheduled(now: Optional[datetime] = None) -> Optional[dict[str, An
         state = PipelineReportState(key=STATE_KEY)
     state.last_sent_at = now
     await state.save()
-    result = await run_audit(settings.PARSER_AUDIT_HOURS, now)
+    result, findings = await _audit(settings.PARSER_AUDIT_HOURS, now)
+    from app.services import audit_autofix
+
+    try:
+        result["autofix"] = await audit_autofix.run(findings)
+    except Exception as exc:  # the audit email never depends on the correction
+        logger.warning("parser audit: automatic correction failed: %s", str(exc)[:200])
+        result["autofix"] = {"mode": audit_autofix.mode(), "flagged": len(findings), "changes": [], "skipped": {},
+                             "written": 0, "too_many": False, "error": str(exc)[:200]}
     sent = 0
     if any(c not in LOW_PRIORITY for c in result["counts"]):
         try:

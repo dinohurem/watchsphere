@@ -20,6 +20,8 @@ class ParserAuditReport(Document):
     stale_counts: Dict[str, int] = Field(default_factory=dict)
     trigger: str = "scheduled"  # scheduled | manual
     emailed_to: int = 0
+    # automatic correction after a scheduled run (app/services/audit_autofix.py), with the values before each change
+    autofix: Dict[str, Any] = Field(default_factory=dict)
 
     class Settings:
         name = "parser_audit_reports"

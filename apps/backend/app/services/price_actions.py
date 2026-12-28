@@ -69,6 +69,8 @@ async def apply_price_action(order: Order, action: str, value=None, rates: Optio
         order.price_flag = None
         order.price_approved = True
     order.updated_at = datetime.utcnow()
+    if action != "approve":
+        order.hand_edited_at = order.updated_at
     await order.save()
 
 
