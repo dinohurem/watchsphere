@@ -54,7 +54,7 @@ async def cleanup_expired_whatsapp_files() -> None:
                 "price_flagged_csv_gridfs_id": None,
                 "files_expire_at": None,
             }})
-            logger.info(f"Cleaned up expired WhatsApp import files for {imp.id}")
+            logger.debug(f"Cleaned up expired WhatsApp import files for {imp.id}")
         except Exception as e:
             logger.error(f"Failed to clean up WhatsApp import {imp.id}: {e}")
 
@@ -645,10 +645,12 @@ async def import_order_rows(
         (r.get("WS-Code") or r.get("ws-code") or r.get("WS-code") or "").strip().upper()
         for r in reader
     } - {""}
-    order_statuses = [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value, OrderStatus.HELD.value]
     watch_spellings = await _stored_spellings(Watch, {"status": "active"}, row_codes)
+    # No status filter: with one, this distinct fetched every order (443k, ~1.1 s on the server); without,
+    # it walks the ws_code index only (~0.1 s). The extra spellings only feed an ``$in`` that the order
+    # query filters by status anyway.
     order_spellings = await _stored_spellings(
-        Order, {"status": {"$in": order_statuses}}, row_codes,
+        Order, {}, row_codes,
         cache_seconds=settings.ORDER_SPELLINGS_CACHE_SECONDS, known=tuple(watch_spellings))
 
     # Build cache for strict ws_code matching.
@@ -695,15 +697,27 @@ async def import_order_rows(
          (r.get("Nummer") or r.get("nummer") or "").strip())
         for r in reader
     }
+    # Active offers of every touched code are peers. Held and expired ones are only ever used when they
+    # are a row dealer's own (refresh / revive), so only those dealers' are read: they were more than half
+    # of the documents this query returned.
+    lite_fields = {"status": 1, "ws_code": 1, "order_type": 1, "whatsapp_phone": 1, "user_name": 1, "user_id": 1,
+                   "superseded_by": 1, "created_at": 1, "price": 1, "currency": 1, "usd_price": 1, "source_text": 1}
     lite_docs = await Order.get_motor_collection().find(
-        {"ws_code": {"$in": order_spellings}, "$or": [
-            {"status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.HELD.value]}},
+        {"ws_code": {"$in": order_spellings}, "status": OrderStatus.ACTIVE.value}, lite_fields,
+    ).to_list(None)
+    row_phones = sorted({phone for _, phone in row_pairs if phone})
+    if row_phones:
+        own = {"$in": row_phones}
+        not_active = [
+            {"status": OrderStatus.HELD.value},
             {"status": OrderStatus.EXPIRED.value,
              "created_at": {"$gte": now - timedelta(days=lifecycle.REVIVE_WINDOW_DAYS)}},
-        ]},
-        {"status": 1, "ws_code": 1, "order_type": 1, "whatsapp_phone": 1, "user_name": 1, "user_id": 1,
-         "superseded_by": 1, "created_at": 1, "price": 1, "currency": 1, "usd_price": 1, "source_text": 1},
-    ).to_list(None)
+        ]
+        seen = {d["_id"] for d in lite_docs}  # an offer can change status between the two reads
+        for who in ({"whatsapp_phone": own}, {"whatsapp_phone": {"$in": [None, ""]}, "user_name": own}):
+            lite_docs += [d for d in await Order.get_motor_collection().find(
+                {"ws_code": {"$in": order_spellings}, **who, "$or": not_active}, lite_fields,
+            ).to_list(None) if d["_id"] not in seen]
     lite_docs.sort(key=lambda d: d["_id"])  # a stable stand-in for the order the old queries returned
     status_of = {d["_id"]: d.get("status") for d in lite_docs}
 

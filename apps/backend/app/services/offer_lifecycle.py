@@ -22,6 +22,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import lru_cache
 from statistics import median
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -31,6 +32,15 @@ from app.services.ws_quality.evidence import currency_guessed as _currency_guess
 from app.services.ws_quality import lifecycle as _lifecycle
 
 logger = logging.getLogger(__name__)
+
+# The guard reads the whole message for every row, and every row of a price list carries the same message:
+# rows x message length, most of an import's row loop on long lists. These readers are pure and the guard
+# only reads what they return, so one reading per text is kept. Done here and not in ws_quality: any edit
+# there changes PARSER_REV and sends every reposted line through the generator again.
+for _name in ("reference_tokens", "currencies_in", "price_readings", "is_advert"):
+    if not hasattr(getattr(_guard, _name), "cache_info"):
+        setattr(_guard, _name, lru_cache(maxsize=4096)(getattr(_guard, _name)))
+_currency_guessed = lru_cache(maxsize=100_000)(_currency_guessed)  # the same stored offers, import after import
 
 WTS_TTL_DAYS = _lifecycle.OFFER_TTL_DAYS
 WTB_TTL_DAYS = _lifecycle.WTB_TTL_DAYS
@@ -321,22 +331,25 @@ def set_fx(rates: Dict[str, float]) -> None:
 def reference_prices(orders: Iterable[Any]) -> Dict[str, Tuple[float, int]]:
     """Reference price per WS code for the price band: median USD of live sell offers,
     one value per dealer (their newest). Codes with fewer than 5 dealers get none."""
-    newest: Dict[str, Dict[str, Tuple[datetime, float]]] = {}
+    seen: Dict[str, Dict[str, List[Tuple[datetime, Any]]]] = {}
     for o in orders:
         if getattr(o.order_type, "value", o.order_type) != "sell" or not o.usd_price or not o.ws_code:
             continue
-        if _currency_guessed(getattr(o, "source_text", None), getattr(o, "currency", None),
-                             getattr(o, "whatsapp_phone", None)):
-            continue  # its USD value rests on a currency the dealer never wrote
         dealer = (o.whatsapp_phone or o.user_id or "").strip()
         code = o.ws_code.strip().upper()
-        ts = o.created_at or datetime.min
-        cur = newest.setdefault(code, {}).get(dealer)
-        if cur is None or ts > cur[0]:
-            newest[code][dealer] = (ts, float(o.usd_price))
+        seen.setdefault(code, {}).setdefault(dealer, []).append((o.created_at or datetime.min, o))
     out: Dict[str, Tuple[float, int]] = {}
-    for code, by_dealer in newest.items():
-        vals = [v for _, v in by_dealer.values()]
+    for code, by_dealer in seen.items():
+        if len(by_dealer) < _guard.MIN_REFERENCE_OFFERS:
+            continue
+        vals = []
+        for offers in by_dealer.values():
+            # The dealer's newest offer whose currency was written; older ones are not even looked at.
+            for _, o in sorted(offers, key=lambda t: t[0], reverse=True):
+                if not _currency_guessed(getattr(o, "source_text", None), getattr(o, "currency", None),
+                                         getattr(o, "whatsapp_phone", None)):
+                    vals.append(float(o.usd_price))
+                    break  # else: its USD value rests on a currency the dealer never wrote
         if len(vals) >= _guard.MIN_REFERENCE_OFFERS:
             out[code] = (median(vals), len(vals))
     return out

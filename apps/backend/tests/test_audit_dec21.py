@@ -41,6 +41,9 @@ def test_reference_price_ignores_guessed_currencies():
     ref = lifecycle.reference_prices(guessed + written)
     assert ref["XY0001"] == (19000, 5)
     assert "XY0001" not in lifecycle.reference_prices(guessed[:4] + written[:1])
+    # A dealer whose newest offer is a guess counts with the older one that states its currency.
+    newer_guess = [_offer(20 + i, 150000, "XY0001 N10 150K", "USD", hk[5 + i]) for i in range(5)]
+    assert lifecycle.reference_prices(written + newer_guess)["XY0001"] == (19000, 5)
 
 
 @pytest.mark.parametrize("line,year,month", [
