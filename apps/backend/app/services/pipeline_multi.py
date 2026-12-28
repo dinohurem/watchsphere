@@ -205,32 +205,26 @@ class group_lease:
 
 async def next_upload(seen: set[str], local_active: set[str], owner: Optional[str] = None, tries: int = 25):
     """The next waiting upload, with its group's lease held by ``owner`` (release it after the
-    upload's status was written). Live uploads oldest first, then backfills newest first, only from
-    groups nobody holds a lease on. The upload itself is chosen again under the lease, so a group's
-    uploads always go in received order, whatever another process did meanwhile."""
-    from app.models.pipeline import PipelineUpload, UploadStatus
-    from app.services.pipeline import MAX_ATTEMPTS
+    upload's status was written). ``pipeline.best_waiting`` gives the order; only from groups nobody
+    holds a lease on and without a "processing" upload. The upload itself is chosen again under the
+    lease, so a group's order holds whatever another process did meanwhile."""
+    from app.models.pipeline import UploadStatus
+    from app.services import pipeline
 
     owner = owner or token()
-    base: dict[str, Any] = {"status": UploadStatus.RECEIVED.value, "attempts": {"$lt": MAX_ATTEMPTS},
+    base: dict[str, Any] = {"status": UploadStatus.RECEIVED.value, "attempts": {"$lt": pipeline.MAX_ATTEMPTS},
                             "_id": {"$nin": [ObjectId(i) for i in seen]}}
 
-    async def best(extra: dict):
-        q = {**base, **extra}
-        nxt = await PipelineUpload.find({**q, "backfill": {"$ne": True}}).sort([("received_at", 1)]).limit(1).to_list()
-        if not nxt:
-            nxt = await PipelineUpload.find({**q, "backfill": True}).sort([("received_at", -1)]).limit(1).to_list()
-        return nxt[0] if nxt else None
-
     for _ in range(tries):
-        blocked = (await leased_groups()) | set(local_active)
-        cand = await best({"group_name": {"$nin": list(blocked)}} if blocked else {})
+        blocked = (await leased_groups()) | set(local_active) | await pipeline.processing_groups()
+        cand = await pipeline.best_waiting({**base, "group_name": {"$nin": list(blocked)}} if blocked else base)
         if cand is None:
             return None
         if not await acquire_lease(cand.group_name, owner):
             continue  # another process was faster; look again without that group
-        mine = await best({"group_name": cand.group_name})
-        if mine is not None:
+        mine = await pipeline.best_waiting({**base, "group_name": cand.group_name})
+        if mine is not None and not await pipeline.processing_groups(cand.group_name):
+            await pipeline.set_aside_older(mine)
             return mine
         await release_lease(cand.group_name, owner)
     return None

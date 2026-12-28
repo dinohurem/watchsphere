@@ -374,15 +374,6 @@ async def _start_background_jobs():
         logger.info("Startup: deleted %d stale generator row file(s)", removed)
     except Exception as e:
         logger.warning(f"Startup: stale generator row files not deleted: {e}")
-    # Clean up any expired GridFS files from previous runs
-    try:
-        from app.api.v1.endpoints.wtb_wts import _cleanup_all_expired
-        await _cleanup_all_expired()
-        from app.api.v1.endpoints.whatsapp import cleanup_expired_whatsapp_files
-        await cleanup_expired_whatsapp_files()
-        logger.info("Startup: cleaned up expired files")
-    except Exception as e:
-        logger.warning(f"Startup: failed to clean up expired files: {e}")
     # Central FX table: refresh when older than a day (the daily cron calls
     # POST /api/v1/fx/refresh; this covers restarts and a missed run).
     try:

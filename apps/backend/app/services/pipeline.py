@@ -1271,6 +1271,58 @@ def kick_processing() -> None:
         _drain_task = asyncio.create_task(_drain_received())
 
 
+async def processing_groups(group: Optional[str] = None) -> set[str]:
+    """Groups with an upload still marked "processing". Their next upload must wait, also when nobody
+    holds the group any more (a stopped instance, before the recovery sweep requeued its upload): a
+    later export processed first moves the watermark past it and the retry reads nothing."""
+    from app.models.pipeline import PipelineUpload, UploadStatus
+
+    query: dict[str, Any] = {"status": UploadStatus.PROCESSING.value}
+    if group is not None:
+        query["group_name"] = group
+    docs = await PipelineUpload.get_motor_collection().find(query, {"group_name": 1}).to_list(None)
+    return {d["group_name"] for d in docs}
+
+
+async def best_waiting(query: dict):
+    """The waiting upload to take next among ``query``: live uploads oldest first (a group's watermark
+    moves forward in order), then backfills newest first. With PIPELINE_LIVE_FIRST_MINUTES set, a live
+    upload received within that window goes before the older queue (see ``set_aside_older``)."""
+    from app.core.config import settings
+    from app.models.pipeline import PipelineUpload
+
+    async def first(extra: dict, order: int):
+        found = await PipelineUpload.find({**query, **extra}).sort([("received_at", order)]).limit(1).to_list()
+        return found[0] if found else None
+
+    live = {"backfill": {"$ne": True}}
+    nxt = None
+    if settings.PIPELINE_LIVE_FIRST_MINUTES > 0:
+        since = datetime.utcnow() - timedelta(minutes=settings.PIPELINE_LIVE_FIRST_MINUTES)
+        nxt = await first({**live, "received_at": {"$gte": since}}, 1)
+    return nxt or await first(live, 1) or await first({"backfill": True}, -1)
+
+
+async def set_aside_older(upload) -> int:
+    """``upload`` is about to run before older live uploads of its group (the live-first lane): turn
+    those into backfills that start at today's watermark, so they still read their messages after
+    this one moved it. Call while holding the group (lease, or the picking lock)."""
+    from app.core.config import settings
+    from app.models.pipeline import PipelineGroupState, PipelineUpload, UploadStatus
+
+    if settings.PIPELINE_LIVE_FIRST_MINUTES <= 0 or upload.backfill:
+        return 0
+    coll = PipelineUpload.get_motor_collection()
+    older = {"group_name": upload.group_name, "status": UploadStatus.RECEIVED.value, "backfill": {"$ne": True},
+             "received_at": {"$lt": upload.received_at}}
+    if await coll.find_one(older, {"_id": 1}) is None:
+        return 0
+    state = await PipelineGroupState.find_one({"group_name": upload.group_name})
+    after = (state.last_message_at if state else None) or datetime.utcnow() - timedelta(days=FIRST_RUN_DAYS)
+    res = await coll.update_many(older, {"$set": {"backfill": True, "processed_from": after}})
+    return res.modified_count
+
+
 async def _next_upload(seen: set[str]):
     """The next waiting upload whose group no other worker is processing."""
     from app.models.pipeline import PipelineUpload, UploadStatus
@@ -1279,15 +1331,13 @@ async def _next_upload(seen: set[str]):
         return await pipeline_multi.next_upload(seen, _active_groups)  # leases the group
     query: dict[str, Any] = {"status": UploadStatus.RECEIVED.value, "attempts": {"$lt": MAX_ATTEMPTS},
                              "_id": {"$nin": [ObjectId(i) for i in seen]}}
-    if _active_groups:
-        query["group_name"] = {"$nin": list(_active_groups)}
-    # Live uploads first, oldest first (a group's watermark moves forward in order). Then backfills,
-    # newest first: yesterday's gap matters more than last week's (Dec 2026, a 17 h backlog was moved
-    # to backfill so the current hour shows first).
-    nxt = await PipelineUpload.find({**query, "backfill": {"$ne": True}}).sort([("received_at", 1)]).limit(1).to_list()
-    if not nxt:
-        nxt = await PipelineUpload.find({**query, "backfill": True}).sort([("received_at", -1)]).limit(1).to_list()
-    return nxt[0] if nxt else None
+    blocked = set(_active_groups) | await processing_groups()
+    if blocked:
+        query["group_name"] = {"$nin": list(blocked)}
+    nxt = await best_waiting(query)
+    if nxt is not None:
+        await set_aside_older(nxt)
+    return nxt
 
 
 async def _drain_received() -> None:
@@ -1331,9 +1381,9 @@ async def _drain_workers(seen: set[str]) -> Optional[str]:
                     return
                 upload = await _next_upload(seen)
                 if upload is None:
-                    # With several processes a waiting upload may only be blocked by another process's
-                    # group lease: keep polling (cheaply) instead of ending the drain.
-                    if pool["busy"] == 0 and not (cross and await _waiting_count(seen)):
+                    # A waiting upload may be blocked by another process's group lease or by an
+                    # abandoned "processing" one: keep polling (cheaply) instead of ending the drain.
+                    if pool["busy"] == 0 and not await _waiting_count(seen):
                         pool["done"] = True
                         return
                 else:
@@ -2315,6 +2365,16 @@ async def storage_loop() -> None:
     except Exception as exc:
         logger.error("pipeline: moving queued files failed: %s", exc)
     while True:
+        # Expired generator / import files, one by one: thousands pile up between restarts. They ran
+        # in app startup and held it (and the pipeline) back for 7 minutes (28 Dec 2026).
+        try:
+            from app.api.v1.endpoints.whatsapp import cleanup_expired_whatsapp_files
+            from app.api.v1.endpoints.wtb_wts import _cleanup_all_expired
+
+            await _cleanup_all_expired()
+            await cleanup_expired_whatsapp_files()
+        except Exception as exc:
+            logger.error("pipeline: cleanup of expired files failed: %s", exc)
         try:
             await storage_cleanup()
         except Exception as exc:

@@ -115,6 +115,11 @@ class Settings(BaseSettings):
     PIPELINE_LAG_ALERT_HOURS: float = 2
     # Also alert when no export arrived for this many hours (the Mac mini stopped sending).
     PIPELINE_NO_UPLOAD_ALERT_HOURS: float = 3
+    # Live uploads received within this many minutes go before the older queue, so current exports
+    # show at once while a backlog drains. Older uploads of such a group become backfills (processed
+    # newest first, the watermark does not skip them; the lag alert no longer counts them).
+    # 0 = off: oldest first.
+    PIPELINE_LIVE_FIRST_MINUTES: int = 90
     # Uploads processed at the same time (never two of the same group). Each run
     # mostly waits on the AI models; the Mac mini sends ~65 hourly exports.
     PIPELINE_WORKERS: int = 3

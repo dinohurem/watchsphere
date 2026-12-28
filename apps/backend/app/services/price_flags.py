@@ -36,6 +36,7 @@ another dealer at the same price, and 737 were compared with only two offers). S
 import logging
 from collections import Counter
 from datetime import datetime
+from functools import lru_cache
 from statistics import median
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -44,9 +45,11 @@ from pymongo import UpdateOne
 from app.models.order import Order, OrderStatus, OrderType
 from app.services import fx
 from app.services import market_stats as ms
-from app.services.ws_quality.evidence import currency_guessed
+from app.services.ws_quality.evidence import currency_guessed as _read_currency_guessed
 
 logger = logging.getLogger(__name__)
+
+currency_guessed = lru_cache(maxsize=100_000)(_read_currency_guessed)  # pure; the pools repeat between imports
 
 CAUSES = ("wrong_currency", "price_from_other_line", "typo", "real_outlier")
 COMMON_CURRENCIES = ("HKD", "USD", "EUR", "CHF", "AED", "SGD", "GBP")
