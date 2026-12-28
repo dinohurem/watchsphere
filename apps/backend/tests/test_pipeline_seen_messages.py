@@ -178,3 +178,64 @@ async def test_a_message_whose_run_failed_is_parsed_by_the_waiting_upload(sdb, m
     assert isinstance(ra, RuntimeError)
     assert [r[0] for r in runs] == ["B", "B"] and "5711/1A" in runs[0][2]
     assert rb["reposts_waited"] == 1 and not pipeline._inflight
+
+
+@pytest.mark.asyncio
+async def test_a_failed_export_is_read_again_after_the_group_moved_on(sdb, monkeypatch):
+    """The next hourly export does not hold the failed one's messages and moves the watermark past them:
+    the retry still reads them, only them, and leaves the watermark alone."""
+    from app.models.pipeline import PipelineGroupState, PipelineUpload
+
+    runs, chats = sdb
+
+    async def no_delete(bucket, fid):
+        return None
+
+    async def no_pause():
+        return None
+
+    monkeypatch.setattr(pipeline, "_delete", no_delete)
+    monkeypatch.setattr(pipeline, "pause_reason", no_pause)
+    await PipelineGroupState(group_name="G", last_message_at=datetime(2026, 11, 25, 9, 59)).insert()
+    chats["h10"] = (b"[25.11.26, 09:30:00] +852 9000 0001: 5167A 2024 hkd 420k\n"
+                    b"[25.11.26, 10:10:00] +852 9000 0001: 5711/1A N11 hkd 1.1m\n")
+    chats["h11"] = b"[25.11.26, 11:10:00] +852 9000 0001: 5712/1R 2024 hkd 2.1m\n"
+    first = PipelineUpload(group_name="G", chat_gridfs_id="h10", chat_sha256="h10")
+    second = PipelineUpload(group_name="G", chat_gridfs_id="h11", chat_sha256="h11")
+    await first.insert()
+    await second.insert()
+
+    works = pipeline._run_generator
+
+    async def breaks(*a, **k):
+        raise RuntimeError("generator down")
+
+    monkeypatch.setattr(pipeline, "_run_generator", breaks)
+    await pipeline.process_upload(str(first.id))
+    monkeypatch.setattr(pipeline, "_run_generator", works)
+    await pipeline.process_upload(str(second.id))
+    assert not any("5711/1A" in r[2] for r in runs)
+
+    await pipeline.process_upload(str(first.id))
+    again = await PipelineUpload.get(first.id)
+    assert again.status.value == "done" and again.new_messages == 1
+    assert any("5711/1A" in r[2] for r in runs) and not any("5167A" in r[2] for r in runs)
+    state = await PipelineGroupState.find_one({"group_name": "G"})
+    assert state.last_message_at == datetime(2026, 11, 25, 11, 10)
+
+
+@pytest.mark.asyncio
+async def test_an_export_whose_file_could_not_be_read_keeps_its_starting_point(sdb, monkeypatch):
+    from app.models.pipeline import PipelineGroupState, PipelineUpload
+
+    async def no_pause():
+        return None
+
+    monkeypatch.setattr(pipeline, "pause_reason", no_pause)
+    mark = datetime(2026, 11, 25, 9, 59)
+    await PipelineGroupState(group_name="G", last_message_at=mark).insert()
+    up = PipelineUpload(group_name="G", chat_gridfs_id="missing", chat_sha256="m")
+    await up.insert()
+    await pipeline.process_upload(str(up.id))
+    again = await PipelineUpload.get(up.id)
+    assert again.status.value == "received" and again.backfill and again.processed_from == mark

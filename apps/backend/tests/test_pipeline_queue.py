@@ -161,7 +161,7 @@ async def test_queue_pending_retries_failed_and_returns_without_waiting(upload_d
     assert queued == 2
     assert fake_processing["order"] == []  # answered before processing ran
     await pipeline._drain_task
-    assert fake_processing["order"] == ["failed-once", "waiting"]
+    assert fake_processing["order"] == ["waiting", "failed-once"]  # a retry waits behind the live uploads
 
 
 # --- hourly exports, lost uploads and backfill ---------------------------------
@@ -400,7 +400,13 @@ async def test_a_hung_upload_is_stopped_and_frees_its_worker(upload_db, monkeypa
     await asyncio.wait_for(pipeline._drain_task, 5)
     assert done == ["next"]
     again = await PipelineUpload.get(hung.id)
-    assert again.status.value == "failed" and "queued again" in again.error
+    # really queued again (it used to stay "failed" for good), behind the live uploads
+    assert again.status.value == "received" and again.backfill and "queued again" in again.error
+    for attempt in (2, 3):
+        await asyncio.wait_for(pipeline.process_upload(str(hung.id)), 5)
+        again = await PipelineUpload.get(hung.id)
+        assert again.attempts == attempt
+    assert again.status.value == "failed" and "not retried" in again.error
 
 
 @pytest.mark.asyncio

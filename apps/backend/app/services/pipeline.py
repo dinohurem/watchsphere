@@ -93,8 +93,8 @@ RECOVERY_RETRY_SECONDS = 60
 # looks again this often.
 PAUSE_RETRY_SECONDS = 10 * 60
 # One upload may run this long. Its heartbeat keeps beating while it hangs, so nothing else would
-# ever free its worker (normal runs take 1-8 min, the slowest seen 16). It fails, and the recovery
-# sweep queues it again up to MAX_ATTEMPTS.
+# ever free its worker (normal runs take 1-8 min, the slowest seen 16). It is queued again like any
+# failed upload (``_queue_again``), up to MAX_ATTEMPTS.
 UPLOAD_TIMEOUT_SECONDS = 45 * 60
 _retry_task: Optional[asyncio.Task] = None
 
@@ -1181,7 +1181,7 @@ async def _process_one(upload_id: str) -> dict:
         try:
             stats = await asyncio.wait_for(_process_claimed(upload), UPLOAD_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
-            raise RuntimeError(f"no result after {UPLOAD_TIMEOUT_SECONDS // 60} min; stopped and queued again")
+            raise RuntimeError(f"no result after {UPLOAD_TIMEOUT_SECONDS // 60} min; stopped")
         timing = stats.get("timing") or {}
         logger.info("pipeline: %s done in %.0fs: %s new message(s), %s parsed, %s repost(s), %s waited, "
                     "%s new order(s); %s", upload.group_name, time.monotonic() - t0, stats.get("new_messages", 0),
@@ -1204,13 +1204,29 @@ async def _process_one(upload_id: str) -> dict:
         return {"paused": str(exc)}
     except Exception as exc:
         logger.exception("pipeline: upload %s (%s) failed: %s", upload_id, upload.group_name, exc)
-        upload.status = UploadStatus.FAILED
-        upload.error = str(exc)[:500]
+        upload.error = str(exc)[:460]
+        if upload.attempts < MAX_ATTEMPTS:
+            _queue_again(upload)
+            upload.error += f" (attempt {upload.attempts} of {MAX_ATTEMPTS}, queued again)"
+        else:
+            upload.status = UploadStatus.FAILED
+            upload.error += f" (attempt {upload.attempts} of {MAX_ATTEMPTS}, not retried)"
         await upload.save()
         return {"error": upload.error}
     finally:
         heartbeat.cancel()
         _claimed_here.discard(upload_id)
+
+
+def _queue_again(upload) -> None:
+    """Put a failed upload back in the queue as a backfill: an export holds about an hour of messages, and
+    the group's later exports move the watermark past them before the retry runs. It waits behind the live
+    exports, so one that keeps failing holds nothing up, and starts where this attempt did
+    (``processed_from``). 22 Dec 2026: 16 exports timed out, stayed ``failed`` and were never read again."""
+    from app.models.pipeline import UploadStatus
+
+    upload.status = UploadStatus.RECEIVED
+    upload.backfill = True
 
 
 async def _heartbeat(upload_id: str, group_name: Optional[str] = None) -> None:
@@ -1487,7 +1503,8 @@ async def queue_pending(limit: int = 20) -> int:
     if failed:
         await coll.update_many(
             {"_id": {"$in": [d["_id"] for d in failed]}, "status": UploadStatus.FAILED.value},
-            {"$set": {"status": UploadStatus.RECEIVED.value}},
+            # A backfill, as in ``_queue_again``: the group's watermark has moved past these messages.
+            {"$set": {"status": UploadStatus.RECEIVED.value, "backfill": True}},
         )
     kick_processing()
     return await coll.count_documents({"status": UploadStatus.RECEIVED.value, "attempts": {"$lt": MAX_ATTEMPTS}})
@@ -1752,16 +1769,17 @@ async def _process_claimed(upload) -> dict:
         state = PipelineGroupState(group_name=upload.group_name)
         await state.insert()
 
-    chat_txt = (await _get(UPLOAD_BUCKET, upload.chat_gridfs_id)).decode("utf-8", errors="replace")
-    # A backfill holds messages behind the watermark that were never processed.
-    after = None if upload.backfill else state.last_message_at
+    # A backfill holds messages behind the watermark that were never processed: all of them when it was
+    # sent as one, those after its first attempt's start when it is a failed upload's retry.
+    after = upload.processed_from if upload.backfill else state.last_message_at
     if after is None and not upload.backfill:
         # A group's first export holds its whole chat history (months, tens of thousands of
         # lines): one such run held a worker for hours and stalled every other group. Start
         # with the last FIRST_RUN_DAYS; older messages come in only as an explicit backfill.
         after = datetime.utcnow() - timedelta(days=FIRST_RUN_DAYS)
+    upload.processed_from = after  # before anything can fail: a retry starts here
+    chat_txt = (await _get(UPLOAD_BUCKET, upload.chat_gridfs_id)).decode("utf-8", errors="replace")
     filtered = await asyncio.to_thread(filter_new_messages, chat_txt, after)
-    upload.processed_from = after
     upload.processed_to = filtered["last"]
     upload.new_messages = filtered["count"]
     stats: dict[str, Any] = {"new_messages": filtered["count"], "modes": {}}
