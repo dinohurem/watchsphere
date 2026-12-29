@@ -1,4 +1,5 @@
 """Text normalisation that has to run BEFORE any matching."""
+import functools
 import re
 import unicodedata
 
@@ -43,5 +44,6 @@ def normalize_numbers(line: str) -> str:
     return s
 
 
+@functools.lru_cache(maxsize=100_000)
 def clean(line: str) -> str:
     return normalize_numbers(normalize_line(line))

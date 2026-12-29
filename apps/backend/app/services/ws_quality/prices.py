@@ -10,6 +10,7 @@ Fixes over the current extractor (each one seen in production data):
   * "305k usdt" -> USD, never HKD
   * "HKD 150280 (Retail 221000 -32%)" -> 150,280 (list/retail prices are ignored)
 """
+import functools
 import re
 from typing import Optional, NamedTuple, Iterable
 from .discount import find_discount
@@ -154,8 +155,13 @@ def _usd_conversions(tagged: list, bare_dollars: list) -> list:
 def mask_references(s: str, references: Iterable[str]) -> str:
     """`s` with every reference written in it blanked out (its digits can never become a price)."""
     for ref in sorted({r for r in references if r}, key=len, reverse=True):
-        s = re.sub(r"(?<![A-Za-z0-9])" + r"[\s./\-]?".join(re.escape(c) for c in re.sub(r"[\s./\-]", "", ref)) + r"(?:\.[A-Za-z0-9]{2,8}){0,4}(?:[-.]\d{2,4})?(?:-[A-Za-z])?(?![A-Za-z0-9])", " ", s, flags=re.I)
+        s = _reference_mask_re(ref).sub(" ", s)
     return s
+
+
+@functools.lru_cache(maxsize=4096)  # compiled patterns are large: keep few
+def _reference_mask_re(ref: str) -> re.Pattern:
+    return re.compile(r"(?<![A-Za-z0-9])" + r"[\s./\-]?".join(re.escape(c) for c in re.sub(r"[\s./\-]", "", ref)) + r"(?:\.[A-Za-z0-9]{2,8}){0,4}(?:[-.]\d{2,4})?(?:-[A-Za-z])?(?![A-Za-z0-9])", re.I)
 
 
 def parse_price(
@@ -164,6 +170,18 @@ def parse_price(
     context_currency: Optional[str] = None,
     references: Iterable[str] = (),
     allow_bare: bool = True,
+) -> Price:
+    """_parse_price, remembered: a stock list asks about the same line many times."""
+    return _parse_price(line, sender_country, context_currency, tuple(references), allow_bare)
+
+
+@functools.lru_cache(maxsize=100_000)
+def _parse_price(
+    line: str,
+    sender_country: Optional[str],
+    context_currency: Optional[str],
+    references: tuple,
+    allow_bare: bool,
 ) -> Price:
     """Extract the asking price of ONE watch line.
 
