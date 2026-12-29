@@ -11,6 +11,7 @@ can use a ``RemarkConfig`` without touching the database.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import unicodedata
@@ -184,8 +185,11 @@ DEFAULT_PLACES: list[tuple[str, str, list[str]]] = [
 
 # --- Text helpers -------------------------------------------------------------
 
+@functools.lru_cache(maxsize=20_000)
 def fold(text: str) -> str:
     """Lowercase and strip accents so 'Zürich' == 'zurich', 'Ombré' == 'ombre'."""
+    if not text or text.isascii():
+        return (text or "").lower()
     nfkd = unicodedata.normalize("NFKD", text or "")
     return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
 

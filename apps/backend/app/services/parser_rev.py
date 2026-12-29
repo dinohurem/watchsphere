@@ -36,7 +36,19 @@ def compute(root: Path = _SERVICES) -> str:
     return h.hexdigest()[:12]
 
 
-PARSER_REV = compute()
+# Source hash -> the revision whose readings it gives, for a change that only makes the parser faster.
+# Without an entry every offer would be read again once for the same result. Add one ONLY after a replay
+# with identical output; any later edit gives another hash, which is a new revision again.
+SAME_READINGS = {
+    "d3255b67c1ae": "49638333ed6d",  # line caches and prefix-tree catalogue patterns, 29 Dec 2026
+}
+
+
+def revision(source_hash: str) -> str:
+    return SAME_READINGS.get(source_hash, source_hash)
+
+
+PARSER_REV = revision(compute())
 
 
 def is_current(rev) -> bool:

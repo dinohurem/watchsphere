@@ -3,6 +3,7 @@ import re
 import csv
 import io
 import json
+import functools
 import logging
 from concurrent.futures.process import BrokenProcessPool
 from contextvars import ContextVar
@@ -23,6 +24,7 @@ from app.services import remark_rules
 from app.services.ws_quality.classify import WTB_WORDS, is_advert, split_sections
 from app.services.ws_quality.dates import DateRead, expand_year, format_month_year, read_date
 from app.services.ws_quality.discount import find_discount, lone_discount
+from app.services.ws_quality import discount as ws_discount, normalize as ws_normalize, prices as ws_prices
 from app.services.ws_quality.evidence import currency_guessed, names_watch, watch_forms
 from app.services.ws_quality.normalize import clean as _ws_clean
 from app.services.ws_quality.prices import _dollar_currency, mask_references, message_currency, parse_price
@@ -729,6 +731,7 @@ def should_skip_message(content: str) -> bool:
 SHORT_BRAND_ALIASES = frozenset({"pp", "ap", "rm", "vc", "gp", "bp", "fm", "jlc", "fpj", "tag", "mbf", "mb&f"})
 
 
+@functools.lru_cache(maxsize=20_000)
 def detect_brand_from_content(content: str) -> Optional[str]:
     """Detect brand mentioned in a message for brand-scoped matching.
     Returns canonical brand name or None. Full brand names count anywhere;
@@ -736,20 +739,23 @@ def detect_brand_from_content(content: str) -> Optional[str]:
     on a line, so 'both tag' never means TAG Heuer."""
     content_lower = remark_rules.fold(content)
     for alias, brand in sorted(BRAND_ALIASES.items(), key=lambda x: len(x[0]), reverse=True):
-        a = re.escape(alias)
-        if alias in SHORT_BRAND_ALIASES:
-            pattern = (r'(?:^|(?<=\n))\s*\W*' + a + r'\W*\s*$'
-                       r'|(?<![a-z0-9])' + a + r'\s*[:.\-]?\s*(?=[a-z]{0,5}\d{2,})')
-            if alias == "tag":
-                if re.search(r'(?:white|both)\s*tags?', content_lower):
-                    continue
-            if re.search(pattern, content_lower, re.MULTILINE):
-                return brand
+        # every pattern holds the alias literally: without it in the text no pattern can match
+        if alias not in content_lower:
             continue
-        pattern = r'(?<![a-zA-Z])' + a + r'(?![a-zA-Z])'
-        if re.search(pattern, content_lower):
+        if alias == "tag" and re.search(r'(?:white|both)\s*tags?', content_lower):
+            continue
+        if _brand_alias_re(alias, alias in SHORT_BRAND_ALIASES).search(content_lower):
             return brand
     return None
+
+
+@functools.lru_cache(maxsize=None)
+def _brand_alias_re(alias: str, short: bool) -> re.Pattern:
+    a = re.escape(alias)
+    if short:
+        return re.compile(r'(?:^|(?<=\n))\s*\W*' + a + r'\W*\s*$'
+                          r'|(?<![a-z0-9])' + a + r'\s*[:.\-]?\s*(?=[a-z]{0,5}\d{2,})', re.MULTILINE)
+    return re.compile(r'(?<![a-zA-Z])' + a + r'(?![a-zA-Z])')
 
 
 
@@ -862,6 +868,26 @@ def _bare_descriptor_alias(alias: str) -> bool:
     a = alias.strip().lower()
     return bool(a) and " " not in a and not re.search(r"\d", a) and a in CANON
 
+
+
+def _trie_alternation(keys) -> str:
+    """The keys as a prefix-tree regex: matches what "k1|k2|..." sorted longest first matches (the longer
+    continuation is tried first, shorter keys on backtracking), without trying every key at every position."""
+    root: dict = {}
+    for key in keys:
+        node = root
+        for ch in key:
+            node = node.setdefault(ch, {})
+        node[""] = True
+
+    def emit(node: dict) -> str:
+        parts = [re.escape(ch) + emit(child) for ch, child in node.items() if ch]
+        if not parts:
+            return ""
+        body = parts[0] if len(parts) == 1 and "" not in node else "(?:" + "|".join(parts) + ")"
+        return body + "?" if "" in node else body
+
+    return emit(root)
 
 
 async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
@@ -1013,19 +1039,14 @@ async def build_watch_index(jsonl_content: Optional[str] = None) -> dict:
         valid = [k for k in keys if k]
         if not valid:
             return None
-        # Sort by length descending so longer keys match first (e.g., "126710blnr jub" before "126710blnr")
-        valid.sort(key=len, reverse=True)
-        alternation = "|".join(re.escape(k) for k in valid)
-        return re.compile(r'(?<![a-zA-Z0-9])(?:' + alternation + r')(?![a-zA-Z0-9])')
+        return re.compile(r'(?<![a-zA-Z0-9])(?:' + _trie_alternation(valid) + r')(?![a-zA-Z0-9])')
 
     def _build_combined_pattern_ref(keys):
         """Like _build_combined_pattern but with /- allowed after match (for references)."""
         valid = [k for k in keys if k]
         if not valid:
             return None
-        valid.sort(key=len, reverse=True)
-        alternation = "|".join(re.escape(k) for k in valid)
-        return re.compile(r'(?<![a-zA-Z0-9])(?:' + alternation + r')(?![a-zA-Z0-9/\-])')
+        return re.compile(r'(?<![a-zA-Z0-9])(?:' + _trie_alternation(valid) + r')(?![a-zA-Z0-9/\-])')
 
     ws_code_pattern = _build_combined_pattern(by_ws_code.keys())
     reference_pattern = _build_combined_pattern_ref(by_reference.keys())
@@ -1279,6 +1300,7 @@ from app.services.ws_quality.dates import _FULL_DATE_RE as _POST_DATE_RE  # noqa
 _LIST_NUMBER_RE = re.compile(r"^\d{1,2}\s*(?:[.)]|\ufe0f?\u20e3)?\s+(?=[A-Za-z]{0,4}[\s\-]?\d{3})")
 
 
+@functools.lru_cache(maxsize=100_000)
 def _extract_ref_from_line(line: str) -> Optional[str]:
     """Extract the reference/model number from a watch line.
     Strips emoji, leading list symbols (→ ▶ • - * |) and condition/status words,
@@ -1389,6 +1411,7 @@ def _strip_metal_tokens(tokens: Optional[list[str]]) -> list[str]:
     return joined.split()
 
 
+@functools.lru_cache(maxsize=50_000)
 def _fold(s: str) -> str:
     return remark_rules.fold(s or "")
 
@@ -2985,7 +3008,8 @@ _REF_SHAPES_RE = re.compile(
 _GLUED_AMOUNT_RE = re.compile(r"\d+(?:usdt?|hkd|eur|aed|rmb|cny|k|m|u|y|yr|year|mm)", re.I)
 
 
-def _reference_tokens(text: str) -> list[str]:
+@functools.lru_cache(maxsize=100_000)
+def _reference_tokens(text: str) -> tuple[str, ...]:
     """References written in `text`; their digits are masked so they can never be read as a price
     ('Looking for 126518 black' has no price, '228235 white rom w11 448k' costs 448k)."""
     out: list[str] = []
@@ -2997,7 +3021,7 @@ def _reference_tokens(text: str) -> list[str]:
         for m in _REF_SHAPES_RE.findall(line):
             if not _GLUED_AMOUNT_RE.fullmatch(m):
                 out.append(m)
-    return out
+    return tuple(out)
 
 
 def _fmt_amount(amount: Optional[int]) -> Optional[str]:
@@ -5720,6 +5744,10 @@ def bare_dollar(text: str) -> bool:
     return bool(_BARE_DOLLAR.search(text or "")) and not _EXPLICIT_DOLLAR.search(text or "")
 
 
+# Pure; the same live offers are the price peers of list after list.
+_peer_currency_guessed = functools.lru_cache(maxsize=100_000)(currency_guessed)
+
+
 async def _load_app_peers(ws_codes: list[str], rates: dict) -> dict[str, list[tuple]]:
     """Active sell offers already in the app for these WS codes, as
     (condition lower, year, price in HKD, dealer) per WS code."""
@@ -5737,7 +5765,7 @@ async def _load_app_peers(ws_codes: list[str], rates: dict) -> dict[str, list[tu
              "whatsapp_phone": 1, "user_id": 1, "source_text": 1},
         )
         async for d in cursor:
-            if currency_guessed(d.get("source_text"), d.get("currency"), d.get("whatsapp_phone")):
+            if _peer_currency_guessed(d.get("source_text"), d.get("currency"), d.get("whatsapp_phone")):
                 continue  # a guessed currency is no basis for switching another price's currency
             hkd = fx_service.convert(d.get("price"), (d.get("currency") or "USD").upper(), "HKD", rates)
             dealer = (d.get("whatsapp_phone") or d.get("user_id") or "").strip()
@@ -5835,6 +5863,13 @@ def _child_init() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
 
+def _clear_line_caches() -> None:
+    """The per-line caches live for one run: a long-lived process must not keep every export's text."""
+    for fn in (remark_rules.fold, ws_normalize.clean, ws_discount.normalize_discount_text, ws_prices._parse_price,
+               detect_brand_from_content, _extract_ref_from_line, _reference_tokens):
+        fn.cache_clear()
+
+
 def _process_messages_in_child(token: str, index_bytes: bytes, remark_config, messages: list[dict],
                                mode: str, group_name: str, ref_month: int, ref_year: int,
                                rates: Optional[dict]) -> dict:
@@ -5848,6 +5883,7 @@ def _process_messages_in_child(token: str, index_bytes: bytes, remark_config, me
     _ACTIVE_REMARK_CONFIG = remark_config
     _fuzzy_match_count = 0
     _fuzzy_match_cache.clear()
+    _clear_line_caches()
     return _process_messages_sync(messages, mode, _child_index["index"], group_name, ref_month, ref_year,
                                   None, rates)
 
@@ -5878,6 +5914,7 @@ async def process_generation(
     global _fuzzy_match_count, _ACTIVE_REMARK_CONFIG
     _fuzzy_match_count = 0
     _fuzzy_match_cache.clear()
+    _clear_line_caches()
 
     # Remark rules (admin panel) and exchange rates are loaded once per run and
     # handed to the sync worker.

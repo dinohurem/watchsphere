@@ -12,6 +12,7 @@ list price x (1 - discount). Rules (discount test chat, 25 Nov 2026):
   * "46800 - 14% = 40248": the dealer's own result wins
   * "- 18ct White Gold" is the gold, not a discount
 """
+import functools
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -41,6 +42,7 @@ _LONE_RX = re.compile(r"(?<![\w.,])(?:less[ \t]+(?P<a>\d{1,2}(?:[.,]\d)?)(?![\d%
 _NOT_A_WORD = {"n", "w", "y", "yr", "new", "used", "full", "set"}
 
 
+@functools.lru_cache(maxsize=100_000)
 def normalize_discount_text(line: str) -> str:
     s = clean(line or "")
     s = s.replace("\t", " ").replace("~", " ").replace("−", "-").replace("–", "-").replace("—", "-")
