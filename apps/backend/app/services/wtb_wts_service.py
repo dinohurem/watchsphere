@@ -5752,19 +5752,21 @@ async def _load_app_peers(ws_codes: list[str], rates: dict) -> dict[str, list[tu
     """Active sell offers already in the app for these WS codes, as
     (condition lower, year, price in HKD, dealer) per WS code."""
     from app.models.order import Order
+    from app.services import covered_reads
     from app.services import fx as fx_service
 
     out: dict[str, list[tuple]] = {}
     if not ws_codes:
         return out
     try:
-        cursor = Order.get_motor_collection().find(
+        docs = await covered_reads.read(
+            Order.get_motor_collection(),
             {"ws_code": {"$in": ws_codes}, "order_type": "sell", "status": "active",
              "price": {"$gt": 0}, "excluded_from_median": {"$ne": True}},
             {"ws_code": 1, "condition": 1, "year": 1, "price": 1, "currency": 1,
              "whatsapp_phone": 1, "user_id": 1, "source_text": 1},
-        )
-        async for d in cursor:
+            covered_reads.BY_WATCH)
+        for d in docs:
             if _peer_currency_guessed(d.get("source_text"), d.get("currency"), d.get("whatsapp_phone")):
                 continue  # a guessed currency is no basis for switching another price's currency
             hkd = fx_service.convert(d.get("price"), (d.get("currency") or "USD").upper(), "HKD", rates)

@@ -32,7 +32,7 @@ from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 from beanie.odm.bulk import BulkWriter
 from pymongo import UpdateOne
 
-from app.services import pipeline_multi
+from app.services import covered_reads, pipeline_multi
 
 logger = logging.getLogger(__name__)
 
@@ -720,11 +720,12 @@ async def _find_orders_for_rows(triples: list[tuple]) -> dict[tuple, Optional[st
     phones = sorted({t[1] for t in wanted})
     by_slot: dict[tuple, list[dict]] = {}
     for i in range(0, len(codes), 200):
-        cursor = Order.get_motor_collection().find(
+        docs = await covered_reads.read(
+            Order.get_motor_collection(),
             {"ws_code": {"$in": codes[i:i + 200]}, "whatsapp_phone": {"$in": phones}},
             {"ws_code": 1, "whatsapp_phone": 1, "source_text": 1, "status": 1, "created_at": 1, "updated_at": 1},
-        )
-        async for d in cursor:
+            covered_reads.BY_DEALER)
+        for d in docs:
             by_slot.setdefault((d.get("ws_code"), d.get("whatsapp_phone")), []).append(d)
     for ws_code, phone, text in wanted:
         docs = by_slot.get((ws_code, phone), [])
@@ -2067,11 +2068,14 @@ async def _refresh_reposts(reposts: list[dict]) -> tuple[int, list[dict]]:
                 for k in _line_keys(part):
                     if k not in wanted or m["ts"] >= wanted[k][0]:
                         wanted[k] = (m["ts"], m)
-        cur = Order.get_motor_collection().find(
-            {"whatsapp_phone": phone, "status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value]},
-             "superseded_by": None},
-            {"source_text": 1, "order_type": 1, "created_at": 1, "status": 1, "price": 1, "year": 1, "parser_rev": 1})
-        async for o in cur:
+        docs = await covered_reads.read(
+            Order.get_motor_collection(),
+            {"whatsapp_phone": phone, "status": {"$in": [OrderStatus.ACTIVE.value, OrderStatus.EXPIRED.value]}},
+            {"source_text": 1, "order_type": 1, "created_at": 1, "status": 1, "price": 1, "year": 1, "parser_rev": 1,
+             "superseded_by": 1}, covered_reads.BY_DEALER)
+        for o in docs:
+            if o.get("superseded_by") is not None:  # not in the query: "is null" would load every offer
+                continue
             hits = [wanted[k] for k in _line_keys(o.get("source_text")) if k in wanted]
             if not hits:
                 continue
@@ -2202,6 +2206,11 @@ REVIEW_IMAGE_DAYS = 10       # approval photos in MongoDB, unless an active orde
 REVIEW_ITEM_DAYS = 7         # Unsure / AI-decision rows nobody reviewed (or reposted) in a week
 
 
+# Photo ids and links are always strings; "$type" is what makes the partial indexes usable.
+HAS_PHOTO_ITEM = {"image_id": {"$type": "string", "$gt": ""}}
+HAS_PHOTO_ORDER = {"source_image": {"$type": "string", "$gt": ""}}
+
+
 async def _active_order_images(db) -> set[str]:
     """Approval photos an active order still shows: through its review row or its source_image."""
     from app.models.order import Order
@@ -2209,14 +2218,19 @@ async def _active_order_images(db) -> set[str]:
     keep: set[str] = set()
     orders = Order.get_motor_collection()
     order_ids: dict[str, set[str]] = {}
-    async for it in db["pipeline_items"].find({"image_id": {"$nin": [None, ""]}, "order_id": {"$nin": [None, ""]}},
-                                               {"image_id": 1, "order_id": 1}):
+    # Asked by photo only, so the small photo indexes answer (6,000 of a million items; with the order id or
+    # the status in the query the database read nearly every item, for 15 minutes, Dec 2026).
+    async for it in db["pipeline_items"].find(HAS_PHOTO_ITEM, {"image_id": 1, "order_id": 1}):
+        if not it.get("order_id"):
+            continue
         order_ids.setdefault(str(it["order_id"]), set()).add(str(it["image_id"]))
     ids = [ObjectId(i) for i in order_ids if ObjectId.is_valid(i)]
     for i in range(0, len(ids), 5000):
         async for o in orders.find({"_id": {"$in": ids[i:i + 5000]}, "status": "active"}, {"_id": 1}):
             keep.update(order_ids.get(str(o["_id"]), ()))
-    async for o in orders.find({"status": "active", "source_image": {"$nin": [None, ""]}}, {"source_image": 1}):
+    async for o in orders.find(HAS_PHOTO_ORDER, {"source_image": 1, "status": 1}):
+        if o.get("status") != "active":
+            continue
         keep.update(re.findall(r"[0-9a-f]{24}", str(o["source_image"])))
     return keep
 
@@ -2298,9 +2312,9 @@ async def storage_cleanup() -> dict:
             pass
 
     ref: set[str] = set()
-    async for d in PipelineItem.get_motor_collection().find({"image_id": {"$nin": [None, ""]}}, {"image_id": 1}):
+    async for d in PipelineItem.get_motor_collection().find(HAS_PHOTO_ITEM, {"image_id": 1}):
         ref.add(str(d["image_id"]))
-    async for d in Order.get_motor_collection().find({"source_image": {"$nin": [None, ""]}}, {"source_image": 1}):
+    async for d in Order.get_motor_collection().find(HAS_PHOTO_ORDER, {"source_image": 1}):
         ref.update(re.findall(r"[0-9a-f]{24}", str(d["source_image"])))
         if FIREBASE_PREFIX in str(d["source_image"]):
             ref.add(str(d["source_image"]).split("/images/", 1)[-1])

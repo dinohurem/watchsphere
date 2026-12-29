@@ -43,6 +43,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from pymongo import UpdateOne
 
 from app.models.order import Order, OrderStatus, OrderType
+from app.services import covered_reads
 from app.services import fx
 from app.services import market_stats as ms
 from app.services.ws_quality.evidence import currency_guessed as _read_currency_guessed
@@ -63,6 +64,8 @@ SAME_PRICE = 0.005
 # Another dealer this close to an offer's price makes that price a market level.
 CORROBORATION = 0.10
 
+# The active offers a new one is compared with; answered by the index ``price_checks_covering`` alone.
+POOL_PROJECTION = {**ms.ORDER_PROJECTION, "source_text": 1}
 SCAN_PROJECTION = {**ms.ORDER_PROJECTION, "source_text": 1, "price_approved": 1, "brand": 1}
 
 
@@ -235,12 +238,12 @@ async def _active_pools(ws_codes: Iterable[str], rates: dict) -> Dict[str, List[
     codes = sorted({c for c in ws_codes if c})
     out: Dict[str, List[ms.Listing]] = {c: [] for c in codes}
     for i in range(0, len(codes), 200):
-        cur = Order.get_motor_collection().find(
+        docs = await covered_reads.read(
+            Order.get_motor_collection(),
             {"ws_code": {"$in": codes[i:i + 200]}, "order_type": OrderType.SELL.value,
              "status": OrderStatus.ACTIVE.value, "excluded_from_median": {"$ne": True}},
-            SCAN_PROJECTION,
-        )
-        async for d in cur:
+            POOL_PROJECTION, covered_reads.BY_WATCH)
+        for d in docs:
             if currency_guessed(d.get("source_text"), d.get("currency"), d.get("whatsapp_phone")):
                 continue  # a currency the dealer never wrote must not hold correct offers as 'wrong currency'
             l = ms.listing_from_order(d, rates)
@@ -248,18 +251,26 @@ async def _active_pools(ws_codes: Iterable[str], rates: dict) -> Dict[str, List[
     return out
 
 
-async def _siblings_by_text(texts: Iterable[str]) -> Dict[tuple, List[tuple]]:
-    """(source_text, phone) -> [(ws_code, price, currency)] of the stored offers of that message."""
-    texts = sorted({t for t in texts if t})
+async def _siblings_by_text(messages: Iterable[tuple]) -> Dict[tuple, List[tuple]]:
+    """(source_text, phone) -> [(ws_code, price, currency)] of the stored offers of that message.
+
+    ``messages``: (source_text, phone). Asked with the phone: that has an index, the text has none, and
+    without it every import read the whole collection here (Dec 2026)."""
+    pairs = sorted({(t, p) for t, p in messages if t}, key=lambda m: (m[1] or "", m[0]))
     out: Dict[tuple, List[tuple]] = {}
-    for i in range(0, len(texts), 200):
-        cur = Order.get_motor_collection().find(
-            {"source_text": {"$in": texts[i:i + 200]}, "price": {"$ne": None}},
+    for i in range(0, len(pairs), 200):
+        chunk = pairs[i:i + 200]
+        docs = await covered_reads.read(
+            Order.get_motor_collection(),
+            {"whatsapp_phone": {"$in": list({p for _, p in chunk})},
+             "source_text": {"$in": list({t for t, _ in chunk})}, "price": {"$ne": None}},
             {"source_text": 1, "whatsapp_phone": 1, "ws_code": 1, "price": 1, "currency": 1},
-        )
-        async for d in cur:
-            out.setdefault((d.get("source_text"), d.get("whatsapp_phone")), []).append(
-                (d.get("ws_code"), d.get("price"), d.get("currency")))
+            covered_reads.BY_DEALER)
+        wanted = set(chunk)  # a text of one dealer sent by another one belongs to its own pair
+        for d in docs:
+            key = (d.get("source_text"), d.get("whatsapp_phone"))
+            if key in wanted:
+                out.setdefault(key, []).append((d.get("ws_code"), d.get("price"), d.get("currency")))
     return out
 
 
@@ -286,7 +297,7 @@ async def check_new_orders(orders: List[Order], rates: Optional[dict] = None) ->
         listing_of[i] = l
         news.setdefault(l.ws_code, []).append(l)
     pairs = [(o.source_text, o.whatsapp_phone) for _, o in todo if o.source_text]
-    stored_siblings = await _siblings_by_text(t for t, _ in pairs)
+    stored_siblings = await _siblings_by_text(pairs)
     held: List[Order] = []
     # The offers of this import by message (source text + phone): looked up, not rescanned per offer.
     by_message: Dict[tuple, List[tuple]] = {}
@@ -394,7 +405,7 @@ async def scan_active(dry_run: bool = True) -> dict:
                 flag = classify(l, pool, rates)
                 if flag:
                     pending.append((l, d, flag))
-        texts = [d.get("source_text") for _, d, f in pending
+        texts = [(d.get("source_text"), d.get("whatsapp_phone")) for _, d, f in pending
                  if f["cause"] in ("typo", "real_outlier") and d.get("source_text")]
         siblings = await _siblings_by_text(texts) if texts else {}
         for l, d, flag in pending:
