@@ -41,6 +41,7 @@ def compute(root: Path = _SERVICES) -> str:
 # with identical output; any later edit gives another hash, which is a new revision again.
 SAME_READINGS = {
     "d3255b67c1ae": "49638333ed6d",  # line caches and prefix-tree catalogue patterns, 29 Dec 2026
+    "4ad0f8ec894e": "49638333ed6d",  # peer prices read from an index, 30 Dec 2026
 }
 
 

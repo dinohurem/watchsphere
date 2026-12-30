@@ -207,6 +207,20 @@ class Order(Document):
             # Covers the WTS/WTB counts of the Market cards and the watch page (index only:
             # 917 ms -> ~75 ms on the server for 40 cards, Dec 2026).
             [("ws_code", 1), ("status", 1), ("order_type", 1)],
+            # Two indexes that hold every field their reads need, so those never load the offers: the
+            # database's cache is a fifth of the data, and one export read up to 70,000 whole offers for a
+            # few small fields (Dec 2026). A field added to one of these projections must be added here.
+            # By watch: price checks of an import (wtb_wts_service._load_app_peers, whatsapp import,
+            # price_flags._active_pools) and the market prices (market_stats).
+            IndexModel([(f, ASCENDING) for f in (
+                "ws_code", "status", "order_type", "price", "currency", "usd_price", "condition", "year",
+                "watch_month", "created_at", "excluded_from_median", "whatsapp_phone", "user_id",
+                "source_text", "_id")], name="price_checks_covering"),
+            # By dealer: reposts, the other offers of a message, the offer of a row (pipeline, price_flags).
+            IndexModel([(f, ASCENDING) for f in (
+                "whatsapp_phone", "ws_code", "source_text", "status", "order_type", "price", "currency",
+                "year", "parser_rev", "superseded_by", "created_at", "updated_at", "_id")],
+                name="dealer_lines_covering"),
             "whatsapp_phone",
             # Pipeline status (polled): newest imported offer. Without it 332k orders are read for one.
             [("first_seen_at", -1)],

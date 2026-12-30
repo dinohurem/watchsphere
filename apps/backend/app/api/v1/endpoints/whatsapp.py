@@ -618,6 +618,7 @@ async def import_order_rows(
     """
     import time as _time
 
+    from app.services import covered_reads
     from app.services import fx as fx_service
     from app.services import offer_lifecycle as lifecycle
 
@@ -702,9 +703,17 @@ async def import_order_rows(
     # of the documents this query returned.
     lite_fields = {"status": 1, "ws_code": 1, "order_type": 1, "whatsapp_phone": 1, "user_name": 1, "user_id": 1,
                    "superseded_by": 1, "created_at": 1, "price": 1, "currency": 1, "usd_price": 1, "source_text": 1}
-    lite_docs = await Order.get_motor_collection().find(
-        {"ws_code": {"$in": order_spellings}, "status": OrderStatus.ACTIVE.value}, lite_fields,
-    ).to_list(None)
+    # The active ones are many (every dealer's) and read from an index alone (``price_checks_covering``), so
+    # without the two fields that are not in it: ``superseded_by`` is checked on the full documents below,
+    # and the name only stands in for a missing phone (few offers, read by id).
+    orders_col = Order.get_motor_collection()
+    lite_docs = await covered_reads.read(
+        orders_col, {"ws_code": {"$in": order_spellings}, "status": OrderStatus.ACTIVE.value},
+        {f: 1 for f in lite_fields if f not in ("user_name", "superseded_by")}, covered_reads.BY_WATCH)
+    no_phone = {d["_id"]: d for d in lite_docs if not d.get("whatsapp_phone")}
+    if no_phone:
+        async for named in orders_col.find({"_id": {"$in": list(no_phone)}}, {"user_name": 1, "superseded_by": 1}):
+            no_phone[named["_id"]].update(named)
     row_phones = sorted({phone for _, phone in row_pairs if phone})
     if row_phones:
         own = {"$in": row_phones}

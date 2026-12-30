@@ -30,6 +30,7 @@ from typing import Iterable, Optional
 from pymongo import DeleteOne, UpdateOne
 
 from app.core.market_constants import LIST_PRICE_COUNTRIES, PERIOD_DAYS
+from app.services import covered_reads
 from app.services.fx import convert, load_rates
 
 logger = logging.getLogger(__name__)
@@ -450,14 +451,20 @@ ORDER_PROJECTION = {
 }
 
 
+def _status_order(doc: dict) -> str:
+    """Active offers first: of two equal offers (``dedup_listings``) the first one read counts."""
+    return doc.get("status") or ""
+
+
 async def _load_listings(ws_codes: list[str], rates: dict[str, float]) -> dict[str, list[Listing]]:
     from app.models.order import Order
 
     out: dict[str, list[Listing]] = {c: [] for c in ws_codes}
     # Held-back offers (suspicious price, not decided yet) count nowhere.
-    cursor = Order.get_motor_collection().find(
-        {"ws_code": {"$in": ws_codes}, "status": {"$ne": "held"}}, ORDER_PROJECTION)
-    async for doc in cursor:
+    docs = await covered_reads.read(
+        Order.get_motor_collection(), {"ws_code": {"$in": ws_codes}, "status": {"$ne": "held"}},
+        ORDER_PROJECTION, covered_reads.BY_WATCH)
+    for doc in sorted(docs, key=_status_order):
         l = listing_from_order(doc, rates)
         out.setdefault(l.ws_code, []).append(l)
     return out
@@ -597,7 +604,9 @@ def recompute_codes_sync(db, names: dict, codes: list[str], rates: dict[str, flo
     for i in range(0, len(codes), 200):
         chunk = codes[i:i + 200]
         listings: dict[str, list[Listing]] = {c: [] for c in chunk}
-        for doc in orders.find({"ws_code": {"$in": chunk}, "status": {"$ne": "held"}}, ORDER_PROJECTION):
+        docs = covered_reads.read_sync(orders, {"ws_code": {"$in": chunk}, "status": {"$ne": "held"}},
+                                       ORDER_PROJECTION, covered_reads.BY_WATCH)
+        for doc in sorted(docs, key=_status_order):
             l = listing_from_order(doc, rates)
             listings.setdefault(l.ws_code, []).append(l)
         info: dict[str, dict] = {}
