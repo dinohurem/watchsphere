@@ -144,6 +144,13 @@ _COND_SLASH_YY_RE = re.compile(r"(?<![a-z])(new|nos|unworn)\s*/\s*(2\d)(?![0-9a-
 
 # a dotted reference with letters in it (Hublot "581.NE.2010.RW.1204", AP "26238ST.OO.2000ST.01")
 _DOTTED_REF_RE = re.compile(r"(?<![0-9a-z.])(?=[0-9a-z.]*[a-z])(?=[0-9a-z.]*[0-9])[0-9a-z]+(?:\.[0-9a-z]+){2,}(?![0-9a-z.])")
+
+
+def strip_dotted_refs(text: str) -> str:
+    """The text without dotted references: the 2010 of "581.NE.2010.RW.1204" is no year."""
+    return re.sub(_DOTTED_REF_RE.pattern, " ", text or "", flags=re.I)
+
+
 _NEW_MONTH_RE = re.compile(r"(?<![a-z])new(?=(?:0?[1-9]|1[0-2])(?![0-9]))")
 
 

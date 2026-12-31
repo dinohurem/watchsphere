@@ -27,7 +27,8 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from app.services.ws_quality.dates import expand_year, strip_arrival_dates
+from app.services.ws_quality.dates import expand_year, strip_arrival_dates, strip_dotted_refs
+from app.services.ws_quality.headings import drop_empty_condition_headings
 from app.services.ws_quality.discount import find_discount
 from app.services import offer_dedupe
 from app.services import offer_lifecycle as lifecycle
@@ -156,7 +157,7 @@ def percents_in(line: str) -> list[float]:
 def written_years(line: str) -> set[int]:
     """Explicit years in the line, in every notation the dealers use (2026New, 22y, N8/26, 11/2020). An
     arrival date ("🛬11/12") is a day, no year."""
-    line = strip_arrival_dates(line)
+    line = strip_dotted_refs(strip_arrival_dates(line))
     years: set[int] = set()
     for m in _YEAR4.finditer(line or ""):
         years.add(int(next(g for g in m.groups() if g)))
@@ -431,7 +432,8 @@ def check_year(order: dict, text: str, lines: list[str]) -> list[dict]:
     idx = own_lines(order, lines) if multi else [0]
     if not idx:
         return []
-    target = lines[idx[0]] if multi else " ".join(lines)
+    shown = (lines[idx[0]] if multi else " ".join(lines)).strip()
+    target = strip_dotted_refs(shown)  # "581.NE.2010.RW.1204": the 2010 is the reference's
     price = order.get("price")
     years = set()
     for m in _YEAR4.finditer(target):
@@ -444,7 +446,7 @@ def check_year(order: dict, text: str, lines: list[str]) -> list[dict]:
     # a card date in the future ("6007A 2027 NEW", "28y") is dropped by the generator on purpose
     years = {y for y in years if y <= _ref_year(order)}
     if years:
-        return [_finding("YEAR_MISSING", order, f"the line says {sorted(years)}, the offer has no year", target.strip())]
+        return [_finding("YEAR_MISSING", order, f"the line says {sorted(years)}, the offer has no year", shown)]
     return []
 
 
@@ -899,7 +901,7 @@ def check_condition_line(order: dict, text: str, lines: list[str]) -> list[dict]
     if not own:
         return []
     # "like new", "99% new", "almost new" is a worn piece sold as good as new: neither word
-    words = _LIKE_NEW.sub(" ", own[0])
+    words = _LIKE_NEW.sub(" ", drop_empty_condition_headings(own[0]))
     new, used = bool(_NEW_WORD.search(words)), bool(_USED_WORD.search(words))
     if cond == "Used" and new and _LIKE_NEW.search(own[0]):
         return []  # "2019, like new - New $800k": the dealer calls it like new, the bare "new" repeats it

@@ -276,7 +276,10 @@ Priority order (checked first to last):
 3. `unworn`, `brand new`, `bnib` -> "Unworn"
 4. `nos`, `stickered`, `sealed` -> "Unworn"
 5. `\bnew\b` (but NOT as part of "like new") -> "Unworn"
-6. `used`, `pre-owned`, `preowned` -> "Used"
+6. `used`, `pre-owned`, `preowned`, `second-hand`, `2nd hand` -> "Used" (not the seconds hand of a dial: `blue second hand`)
+
+A condition heading with a colon and no amount below it (`pam01539 64800 n12 -38` / `Pp:` / `Used:`) is an empty
+section of the dealer's template, not the condition of the watch above (`ws_quality/headings.py`, Dec 30 audit).
 
 Examples:
 - `Patek Used✨✨` -> section condition = "Used"
@@ -827,6 +830,12 @@ Examples:
 - `$565000-25%` -> price 565,000 * 0.75 = `423,750`
 - `134000-35%` -> price 134,000 * 0.65 = `87,100`
 - `$83000-35%` -> price 83,000 * 0.65 = `53,950`
+
+The AI verification may not replace a calculated discount price with the number it was calculated from (`64800 -38`
+is 40,176; the AI put 64,800 back, Dec 30 audit).
+
+A condition glued to an amount with a currency (`new125000 usdt`) is split first; `new2024`, `new10` and
+`new126500LN` stay as they are.
 
 ### 8.7 Dot Handling in Prices
 

@@ -24,6 +24,7 @@ from app.services import remark_rules
 from app.services.ws_quality.classify import WTB_WORDS, is_advert, split_sections
 from app.services.ws_quality.dates import DateRead, expand_year, format_month_year, read_date
 from app.services.ws_quality.discount import find_discount, lone_discount
+from app.services.ws_quality.headings import drop_empty_condition_headings
 from app.services.ws_quality import discount as ws_discount, normalize as ws_normalize, prices as ws_prices
 from app.services.ws_quality.evidence import currency_guessed, names_watch, watch_forms
 from app.services.ws_quality.normalize import clean as _ws_clean
@@ -1111,12 +1112,19 @@ def _normalize_price_text(text: str) -> str:
     # and the price was read as 107,000)
     text = _DOUBLED_CUR_RE.sub(r'\1', text)
     # 'naked$210100': a word glued to the currency sign of the amount (not 'HK$', 'US$', 'S$')
+    # 'new125000 usdt': the condition glued to the amount (Dec 30 audit: the line had no price, so its year and
+    # condition went to the watch below)
+    text = _COND_GLUED_AMOUNT_RE.sub(r'\1 ', text)
     text = _WORD_GLUED_SIGN_RE.sub(
         lambda m: m.group(1) if m.group(1).lower() in _SIGN_PREFIXES else m.group(1) + ' ', text)
     return text
 
 
 _DOUBLED_CUR_RE = re.compile(r'(?<![a-z])(hkd|usdt|usd|eur|gbp|chf|aed|sgd|rmb|cny|jpy)[ \t]?\1(?![a-z])', re.I)
+# only with a currency behind it, and never a year ('new2024 usdt 65000') or a reference ('new126500LN')
+_COND_GLUED_AMOUNT_RE = re.compile(
+    r'(?<![A-Za-z])(new|used|unworn|nos)(?=(?:\d{5,8}|\d{1,3}(?:[.,]\d{3})+|\d+(?:\.\d+)?[ \t]?[km])[ \t]?'
+    r'(?:hkd|hk\$|usdt|usd|eur|aed|chf|sgd|gbp|rmb|cny)(?![a-z]))', re.I)
 _WORD_GLUED_SIGN_RE = re.compile(r'(?<![A-Za-z])([A-Za-z]+)(?=[$€£¥][ \t]?\d)')
 _SIGN_PREFIXES = {'hk', 'us', 'u', 's', 'sg', 'au', 'a', 'c', 'ca', 'nt', 'nz', 'r',
                   'hkd', 'usd', 'usdt', 'sgd', 'aud', 'cad', 'eur', 'gbp', 'chf', 'aed', 'rmb', 'cny', 'jpy'}  # 'USD$780,100'
@@ -3452,8 +3460,13 @@ _N_DATE = re.compile(r"(?<![A-Za-z0-9])N\s?(?:0?[1-9]|1[0-2])(?:\s?[/.\-]\s?(?:2
 # 1. condition word in the line  2. N-month (card date)  3. section header above  4. the year.
 # "none" (None here, "" in the CSV) = the line does not tell us; such offers stay out of the
 # Unworn and Used prices and only count for "all".
+# "N12(second-hand)", "2nd hand" (Dec 30 audit). Not the seconds hand of the dial ("blue second hand").
+_SECOND_HAND = (r"(?<![a-z])(?<!central )(?<!centre )(?<!center )(?<!sweep )(?<!small )(?<!running )(?<!blue )"
+                r"(?<!red )(?<!black )(?<!white )(?<!green )(?<!gold )(?<!orange )(?<!yellow )"
+                r"(?:second|(?<!\d)2nd)[\s-]?hand(?![a-z])")
 _WTS_USED_RE = re.compile(
     r"(?<![a-z])(?:like\s*new|as\s*new|used|pre[\s-]?owned|polished|scratch\w*|worn)(?![a-z])"
+    r"|" + _SECOND_HAND +
     # "2010 fresh service", "just serviced": a serviced watch has been worn ("fresh" here is the service, not the watch)
     r"|(?<![a-z])(?:fresh(?:ly)?|just|recently|full(?:y)?)\s*servic(?:e|ed)(?![a-z])"
     r"|(?<![\d.,])9\d\s*%(?!\s*(?:off|deposit|discount|stickers?|plastics?|protective))|二手"
@@ -3619,7 +3632,7 @@ def _detect_section_condition(line: str, mode: str = "WTS") -> Optional[str]:
         return used_label
     if has('unworn', 'brand new', 'bnib', 'nos', 'stickered', 'sticker', 'stickers', 'sealed', 'fresh', 'new'):
         return unworn_label
-    if has('used', 'pre-owned', 'preowned', 'polished'):
+    if has('used', 'pre-owned', 'preowned', 'polished') or re.search(_SECOND_HAND, cleaned):
         return used_label
     return None
 
@@ -3901,6 +3914,7 @@ def _date_or_quantity_token(token: str) -> bool:
 
 def _has_reflike_token(line: str) -> bool:
     text = _WORD_DOT_AMOUNT_RE.sub(r"\1. ", _normalize_hyphens(_clean_text(line)))
+    text = _COND_GLUED_AMOUNT_RE.sub(r"\1 ", text)
     for m in _REFLIKE_RE.finditer(text):
         token = m.group(0).strip("./-")
         if _NOT_REF_TOKEN_RE.match(token) or _date_or_quantity_token(token):
@@ -4907,6 +4921,7 @@ def _fill_fields(row: dict, scope: str, ctx: dict, watch: Optional[dict], *, lin
         row["Zustand"] = extract_condition_from_line(scope, section_condition, mode, ctx["ref_year"]) or ""
     elif mode == "WTS" and "\n" in scope:
         header_cond, body = _listing_header_condition(scope, mode, ctx)
+        body = drop_empty_condition_headings(body)
         row["Zustand"] = wts_condition(body, header_cond, ctx["ref_year"]) or ""
     else:
         row["Zustand"] = extract_condition(scope, mode, ref_year=ctx["ref_year"]) or ""
@@ -5355,6 +5370,14 @@ def price_in_text(price: str, text: str) -> bool:
     if not v:
         return False
     return int(round(v)) in _price_values_in_text(text)
+
+
+def _is_discount_base(price: str, text: str, row_price: Optional[str]) -> bool:
+    """`price` is the number a discount in `text` is taken from, and the row holds the discounted result."""
+    d = find_discount(_normalize_price_text(text or ""))
+    current = _num((row_price or "").split(" ")[0])
+    v = _num(_format_price(price) or price)
+    return bool(d and v and current and round(v) == round(d.base) and abs(current - d.price) <= 1)
 
 
 def _rows_to_csv(rows: list[dict]) -> str:
@@ -6193,11 +6216,17 @@ async def process_generation(
 
             # Never accept a price that is not in the text (7118/1200R … 177000usdt
             # must not become 7,118 USD).
-            src_text = (matched_rows[row_idx] if tier == "matched" else needs_review_rows[row_idx])
-            src_text = src_text.get("_original_content") or src_text.get("Original Text") or ""
+            src_row = matched_rows[row_idx] if tier == "matched" else needs_review_rows[row_idx]
+            src_text = src_row.get("_original_content") or src_row.get("Original Text") or ""
             if new_price and not price_in_text(str(new_price), src_text):
                 if new_price:
                     logger.info(f"AI verify: ignoring price {new_price} not found in text")
+                new_price = None
+                new_currency = None
+            # Nor the list price when the row holds the discounted one ("64800 -38" is 40,176, a number that
+            # stands nowhere in the text: Dec 30, the AI put 64,800 back).
+            if new_price and _is_discount_base(str(new_price), src_text, src_row.get("Preis")):
+                logger.info(f"AI verify: ignoring list price {new_price}, the row holds the discounted price")
                 new_price = None
                 new_currency = None
 
