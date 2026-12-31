@@ -1174,6 +1174,22 @@ def _clean_text(text: str) -> str:
     return cleaned
 
 
+_WATCH_LINE_TOKEN_RE = re.compile(r'(?<![\w+$€£.,/\-])[A-Za-z]{0,5}\d{3,}[A-Za-z0-9/\-.]*')
+
+
+def _brand_line_has_reference(cleaned: str) -> bool:
+    """A reference anywhere in a line that starts with a brand, also behind the condition ('JLC New Q1362510 -
+    2023', 'PP New 5269R ...'): letters and at least four digits, or a bare number of five or six. A date, amount,
+    phone number or count ('Rolex stock 20261231', 'Rolex Used 100pcs') is none."""
+    for m in _WATCH_LINE_TOKEN_RE.finditer(cleaned):
+        tok = m.group(0).rstrip('.-/')
+        if _is_non_ref_token(tok, cleaned[m.end():]) or (not tok.isdigit() and _NOT_REF_TOKEN_RE.match(tok)):
+            continue
+        if re.fullmatch(r'\d{5,6}', tok) or (re.search(r'[A-Za-z]', tok) and sum(c.isdigit() for c in tok) >= 4):
+            return True
+    return False
+
+
 def detect_brand_header(line: str) -> Optional[str]:
     """Detect if a line is a brand section header.
     Returns the canonical brand name or None.
@@ -1188,6 +1204,9 @@ def detect_brand_header(line: str) -> Optional[str]:
 
     # Also strip asterisks (WhatsApp bold markers)
     cleaned = cleaned.replace('*', '').strip()
+    # Before the words behind 'New' / 'Used' are cut off: the reference often stands there
+    if _brand_line_has_reference(_normalize_hyphens(cleaned)):
+        return None
     cleaned_lower = cleaned.lower().strip()
 
     # Remove trailing condition/status words and "stock" to isolate brand
