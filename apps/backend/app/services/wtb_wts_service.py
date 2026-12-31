@@ -1174,6 +1174,8 @@ def _clean_text(text: str) -> str:
     return cleaned
 
 
+# 'RM 27-05', 'RM65-01': two digits in front of the hyphen, too short for the general reference pattern
+_RM_HYPHEN_REF_RE = re.compile(r'(?<![a-z0-9])rm\s?\d{2,3}-\d{2}(?!\d)', re.I)
 _WATCH_LINE_TOKEN_RE = re.compile(r'(?<![\w+$€£.,/\-])[A-Za-z]{0,5}\d{3,}[A-Za-z0-9/\-.]*')
 
 
@@ -1181,6 +1183,8 @@ def _brand_line_has_reference(cleaned: str) -> bool:
     """A reference anywhere in a line that starts with a brand, also behind the condition ('JLC New Q1362510 -
     2023', 'PP New 5269R ...'): letters and at least four digits, or a bare number of five or six. A date, amount,
     phone number or count ('Rolex stock 20261231', 'Rolex Used 100pcs') is none."""
+    if _RM_HYPHEN_REF_RE.search(cleaned):
+        return True
     for m in _WATCH_LINE_TOKEN_RE.finditer(cleaned):
         tok = m.group(0).rstrip('.-/')
         if _is_non_ref_token(tok, cleaned[m.end():]) or (not tok.isdigit() and _NOT_REF_TOKEN_RE.match(tok)):
