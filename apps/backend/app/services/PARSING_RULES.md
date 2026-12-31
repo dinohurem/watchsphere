@@ -246,6 +246,12 @@ Processing steps:
 5. Strip decorative characters: dashes, underscores, equals, asterisks
 6. Match against `BRAND_ALIASES`
 
+A line that carries a reference is a watch line, never a header, also when the reference stands behind the
+condition (`JLC New Q1362510 - 2023 Full set`, `PP New 5269R ...`). This is checked before step 3 cuts the line.
+Taken for a header, the offer was lost from a list, and in a block its year, condition and remarks went to the
+next watch (Dec 31 audit). Dates, phone numbers, amounts and counts (`Rolex stock 20261231`, `Rolex Used 100pcs`)
+are no references: those lines stay headers.
+
 Real-world header examples:
 
 | Raw Line | After Cleanup | Matched Brand |
