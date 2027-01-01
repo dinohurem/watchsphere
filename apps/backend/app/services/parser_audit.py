@@ -27,7 +27,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from app.services.ws_quality.dates import expand_year, strip_arrival_dates, strip_dotted_refs
+from app.services.ws_quality.dates import _NEW_MONTH_RE, expand_year, strip_arrival_dates, strip_dotted_refs
 from app.services.ws_quality.headings import drop_empty_condition_headings
 from app.services.ws_quality.discount import find_discount
 from app.services import offer_dedupe
@@ -90,7 +90,8 @@ _ANY_YEAR4 = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)(?![.,]\d{3}(?!\d))(?!\.[
 _YY_NMONTH = re.compile(r"(?<![0-9A-Za-z.,/\-])(2[3-7])[nNwW](1[0-2]|0?[1-9])(?![0-9A-Za-z])")
 _YEAR_APOS = re.compile(r"['’](\d{2})(?!\d)")
 # the year part must not be a price: "N6 / 84k N5" is two offers, not June 1984
-_MONTH_YEAR = re.compile(r"(?<![\w/.,])(?:[nNwW]\s*)?(1[0-2]|0?[1-9])\s*/\s*(\d{4}|\d{2})(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
+# ("black,N7/26": a comma may stand in front of the N, not in front of a bare number)
+_MONTH_YEAR = re.compile(r"(?:(?<![\w/.])[nNwW]\s*|(?<![\w/.,]))(1[0-2]|0?[1-9])\s*/\s*(\d{4}|\d{2})(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
 _NMONTH = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d/])(?![A-Za-z]{1,4}\d{3})")
 _PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
 _LINKS = re.compile(r"^\s*-?\s*links?\b", re.I)
@@ -186,7 +187,8 @@ def year_anywhere(year: int, text: str) -> bool:
 
 
 def has_n_month(line: str) -> bool:
-    return bool(_NMONTH.search(line or ""))
+    """N11, W1, /N11/, "new11" (the N-month spelled out, as the parser reads it)."""
+    return bool(_NMONTH.search(line or "") or _NMONTH_LIST.search(line or "") or _NEW_MONTH_RE.search((line or "").lower()))
 
 
 # --------------------------------------------------------------------------- #
@@ -196,7 +198,9 @@ _REF_TOKEN = re.compile(r"^[A-Za-z]{0,3}\d{3,6}[A-Za-z]{0,6}(?:[-/.][A-Za-z0-9]+
 _NOT_REF = re.compile(
     r"^(?:(?:19|20)\d{2}[A-Za-z]{0,4}|(?i:new|used|unworn|mint|card|year|yr|fs)(?:19|20)\d{2}[yY]?|\d{2}[yY]|[nNwW]\d{1,2}(?:/\d{2,4})?|\d{1,2}/\d{2,4}"
     # "2025.08y", "2025-08", "08.2025": a year and its month, never a reference
-    r"|(?:19|20)\d{2}[./-][nNwW]?\d{1,2}[yY]?|\d{1,2}[./-](?:19|20)\d{2}[yY]?)$")
+    r"|(?:19|20)\d{2}[./-][nNwW]?\d{1,2}[yY]?|\d{1,2}[./-](?:19|20)\d{2}[yY]?"
+    # "LC100": the country the watch was delivered to
+    r"|(?i:lc)\d{2,3})$")
 
 
 # '250k', 'hkd250k', '1.86m', '570000usdt', 'hkd2.018M', '500Ku', '1.05musdt', '265000u': a price, never a reference
@@ -614,10 +618,12 @@ _NOISE = re.compile(
     r"|\d[\d.,]*\s*(?:hkd|hk|usdt|usd|aed|eur|euro|chf|gbp|rmb|cny)(?![A-Za-z])|\d[\d.,]*\s*[$€£¥](?!\s*\d)", re.I)
 _WEAK_REF = re.compile(r"^\d{3}\.\d{3}$")
 # "XYZ8AB 2024 USED": a capitals model code with a single digit, a watch line ref_tokens does not see
-_CAPS_CODE = re.compile(r"^(?=[A-Z0-9]*\d)(?=(?:[0-9]*[A-Z]){3})(?![0-9]+MM$)[A-Z][A-Z0-9]{4,9}$")
+_CAPS_CODE = re.compile(r"^(?=[A-Z0-9]*\d)(?=(?:[0-9]*[A-Z]){3})(?!X?[0-9]+MM$)[A-Z][A-Z0-9]{4,9}$")
 # "W11 73100", "2026 new 305100", "N12  409100-22": a price, its discount and a date under a watch line
 _PRICE_NUM = re.compile(r"^\d{4,7}(?:-\d{1,2}(?:\.\d)?)?$")
 _YEAR_WORD = re.compile(r"^(?:19|20)\d{2}[A-Za-z]+$")  # "2017Watch", "2024Y"
+# "RM 21-01rg": too short for _REF_TOKEN
+_RM_REF = re.compile(r"(?<![A-Za-z0-9])RM\s?\d{2}-\d{2}(?!\d)", re.I)
 
 
 def watch_tokens(line: str) -> list[str]:
@@ -627,6 +633,7 @@ def watch_tokens(line: str) -> list[str]:
     toks = [t for t in ref_tokens(cleaned) if not _WEAK_REF.match(t) and not _YEAR_WORD.match(t)]
     toks += [t for t in (re.sub(r"^[^\w]+|[^\w]+$", "", r) for r in cleaned.split())
              if _CAPS_CODE.match(t) and not _NOT_REF.match(t) and not _PRICE_TOKEN.match(t) and t not in toks]
+    toks += [m.group(0) for m in _RM_REF.finditer(cleaned) if not toks]
     # a line that is only a number ("🔖 17544", a stock id) is not a watch line of its own
     if toks and all(t.isdigit() for t in toks):
         rest = cleaned
@@ -691,8 +698,8 @@ _MONTHS = {m: n for n, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun",
 _YEAR_SLASH_MONTH = re.compile(r"(?<![\d.,/])(?:19|20)\d{2}\s*[/.\-]\s*(1[0-2]|0?[1-9])(?![\d/]|[.,]\d)(?!\s*[kKmM](?![a-zA-Z]))")
 
 
-# "W10/W11", "N1/N10" (alternatives), but not "N8/26" (month/year, read by _MONTH_YEAR) or "N6/84k" (month/price)
-_NMONTH_LIST = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d])(?![A-Za-z]{1,4}\d{3})(?!\s*/\s*\d{1,4}(?![\d]|\s*[kKmM]))")
+# "W10/W11", "N1/N10" (alternatives), but not "N8/26" (month/year, read by _MONTH_YEAR) or "N6/84k", "/N12/ 1.86m" (month/price)
+_NMONTH_LIST = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d])(?![A-Za-z]{1,4}\d{3})(?!\s*/\s*\d{1,4}(?![\d]|[.,]\d|\s*[kKmM]))")
 _MONTH_DASH_YEAR = re.compile(r"(?<![\d/.,-])(1[0-2]|0?[1-9])\s*-\s*(?:19|20)\d{2}(?!\d)")
 
 
@@ -702,6 +709,8 @@ def written_months(text: str) -> set[int]:
     out: set[int] = set()
     for m in _NMONTH_LIST.finditer(text or ""):
         out.add(int(m.group(1)))
+    for m in _NEW_MONTH_RE.finditer((text or "").lower()):  # "new11"
+        out.add(int(re.match(r"\d{1,2}", text.lower()[m.end():]).group(0)))
     for m in _YY_NMONTH.finditer(text or ""):
         out.add(int(m.group(2)))
     for m in _MONTH_DASH_YEAR.finditer(text or ""):

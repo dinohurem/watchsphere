@@ -295,7 +295,8 @@ def test_structured_row_carries_the_photo_flag_to_the_pipeline():
     ("RM52-01 white ceramic blue skull 2014 $1530000U", 1530000, 2014, True),
     ("126610ln watch and card $12700 plus label", 12700, None, True),
     ("126710 hkd 2025k", 2025000, None, True),            # a price, not a year
-    ("6007A/000G-H049 2027 2.20M HKD", 2200000, None, True),  # a future card date is dropped on purpose
+    # a future card date is dropped on purpose (next year: a fixed 2027 was no longer the future on 1 Jan 2027)
+    (f"6007A/000G-H049 {datetime.utcnow().year + 1} 2.20M HKD", 2200000, None, True),
 ])
 def test_repost_does_not_keep_an_offer_without_the_year_its_line_writes(line, price, year, keeps):
     from app.services.offer_lifecycle import reading_matches_line

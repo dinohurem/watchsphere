@@ -3488,7 +3488,7 @@ _WTS_USED_RE = re.compile(
     r"|" + _SECOND_HAND +
     # "2010 fresh service", "just serviced": a serviced watch has been worn ("fresh" here is the service, not the watch)
     r"|(?<![a-z])(?:fresh(?:ly)?|just|recently|full(?:y)?)\s*servic(?:e|ed)(?![a-z])"
-    r"|(?<![\d.,])9\d\s*%(?!\s*(?:off|deposit|discount|stickers?|plastics?|protective))|二手"
+    r"|(?<![\d.,])9\d\s*%(?!\s*(?:off|deposit|discount|(?:full\s*)?stickers?|plastics?|protective))|二手"
     # "- Mint 04/2016", "mint condition": a used grade. Not "mint green" / "mint jub" (a dial colour).
     r"|(?:(?<=-\s)|(?<=-)|(?<=–\s))mint(?![a-z])(?!\s*(?:green|dial|jub|oys))|(?<![a-z])mint\s*cond\w*"
 )

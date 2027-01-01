@@ -135,8 +135,15 @@ _ARRIVAL_DATE_RE = re.compile(
     r"(?:on\s+)?\d{1,2}\s*[/.\-]\s*\d{1,2}(?![\d/.\-])", re.I)
 
 
+# "w12 101k 12/31🇭🇰", "126508 w1 489k\n1/11🇭🇰": a day next to a flag is the day the watch lands there, when the text
+# already gives the card month (N12, W1). Without one, "11/24🇭🇰" can be the card date and stays.
+_FLAG_DATE_RE = re.compile(r"(?<![0-9a-z/.\-])\d{1,2}\s?/\s?\d{1,2}(?=\s*[\U0001F1E6-\U0001F1FF]{2})", re.I)
+_CARD_MONTH_RE = re.compile(r"(?<![a-z0-9])[nw](?:0?[1-9]|1[0-2])(?![0-9])(?![a-z]{1,4}\d{3})", re.I)
+
+
 def strip_arrival_dates(text: str) -> str:
-    return _ARRIVAL_DATE_RE.sub(" ", text or "")
+    text = _ARRIVAL_DATE_RE.sub(" ", text or "")
+    return _FLAG_DATE_RE.sub(" ", text) if _CARD_MONTH_RE.search(text) else text
 
 
 _COND_SLASH_YY_RE = re.compile(r"(?<![a-z])(new|nos|unworn)\s*/\s*(2\d)(?![0-9a-z/.,])")
