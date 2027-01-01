@@ -695,6 +695,9 @@ Rules added after the parser audit of 4-5 Dec 2026:
   is a range of months, not August 2010.
 - `2025.2`, `2024.12` are year + month (`02/25`, `12/24`), like `2025-8` and `2025/09`.
 - `05y`-`09y` and `12-year card` are card years (2005-2009, 2012); `for 24 years` is not read.
+- A day next to a flag is an arrival day when the text already gives the card month: `w12 101k 12/31🇭🇰` is
+  `12/26`, `w1 489k` above `1/11🇭🇰` is January of this year (Jan 1 audit: read as 2031 the date was lost, read as
+  2011 the watch became Used). Without an N-/W-month, `11/24🇭🇰` stays a card date.
 - Vintage years `1960`-`1999` (`3970EJ 1996`, `1994y`) are read when not glued to a word.
 - The digits of a TAG Heuer style reference are no year: `CAZ2012.BA0876 26y` is 2026.
 - Price masking keeps the year in `2025 $788000hkd`, `$$483,000,2022y` and `2020, HKD ... 263000`.
@@ -927,6 +930,9 @@ If a bare numeric token is found, currency defaults by sender country:
 | `handling marks`, `handling mark` | Handling Marks |
 | `polished` | Polished |
 | `used`, `worn`, `pre-owned`, `preowned` | Used |
+
+`90%`-`99%` counts as a used grade (`99% new`), but not in front of stickers, plastics, a deposit or a discount:
+`NEW (90% Fullsticker)` is Unworn.
 
 Keywords are matched longest-first to ensure `"brand new"` matches before `"new"`, and `"like new"` matches before `"new"`. Each keyword must stand as a whole word (`new` does not fire inside `renew`), and replaced-part phrases such as `new clasp`, `new papers` or `new bracelet` are removed before matching, so they never make a watch Unworn.
 
