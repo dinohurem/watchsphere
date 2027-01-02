@@ -2203,7 +2203,9 @@ UNUSED_IMAGE_HOURS = 6       # an approval image no item / order points to
 # up (Dec 2026); 14 days of them were 6.7 million rows and half of all stored data.
 EXTRACTED_LISTING_DAYS = 7
 REVIEW_IMAGE_DAYS = 10       # approval photos in MongoDB, unless an active order shows them
-REVIEW_ITEM_DAYS = 7         # Unsure / AI-decision rows nobody reviewed (or reposted) in a week
+# Unsure / AI-decision rows nobody reviewed (or reposted) this long. Was 7: after a backlog they were
+# 1.4 million rows and 3 of 5.5 GB, more than the 5 GB Flex plan holds (Jan 2027).
+REVIEW_ITEM_DAYS = 3
 
 
 # Photo ids and links are always strings; "$type" is what makes the partial indexes usable.

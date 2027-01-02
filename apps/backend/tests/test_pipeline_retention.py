@@ -42,6 +42,22 @@ async def _image(db, days_ago: float) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["unsure", "ai_decision"])
+async def test_unreviewed_rows_are_kept_three_days(db, kind):
+    database, _ = db
+    items = database["pipeline_items"]
+    await items.insert_many([
+        {"_id": "old", "kind": kind, "status": "pending", "created_at": NOW - timedelta(days=4)},
+        {"_id": "recent", "kind": kind, "status": "pending", "created_at": NOW - timedelta(days=2)},
+    ])
+
+    out = await pipeline.retention_cleanup(NOW)
+
+    assert out["review_items"] == 1
+    assert [d["_id"] async for d in items.find()] == ["recent"]
+
+
+@pytest.mark.asyncio
 async def test_old_extracted_listings_go_new_ones_stay(db):
     database, _ = db
     await database["extracted_watch_listings"].insert_many(
@@ -54,7 +70,7 @@ async def test_old_extracted_listings_go_new_ones_stay(db):
 
 
 @pytest.mark.asyncio
-async def test_unreviewed_rows_expire_after_a_week_reposted_and_resolved_stay(db):
+async def test_unreviewed_rows_expire_after_three_days_reposted_and_resolved_stay(db):
     database, _ = db
     items = database["pipeline_items"]
     await items.insert_many([
