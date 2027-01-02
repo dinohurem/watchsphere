@@ -769,6 +769,22 @@ _VIXI_RE = re.compile(r"(?<=\d)vixi(jub|oys)?(?![a-z])|(?<![a-z])vixi(jub|oys)(?
 _BAGUETTE_TYPO_RE = re.compile(r"(?<![a-z])(?:baquette|bagette|baggette|baguete)(?![a-z])", re.I)
 
 
+# '→ 58-01 2022 used 2.8m hkd', '67-02 Alexis n11/2026 529k usdt' in a Richard Mille list: the reference without 'RM'.
+# The second part of an RM reference is 01-05, so 'MM-YY' card dates of recent years ('10-24') never match
+_RM_NAMED_RE = re.compile(r"(?<![a-z])(?:rm\s?\d{2}|richard\s?mille)", re.I)
+_RM_BARE_REF_RE = re.compile(r"^([^\w$€£]*(?:(?:brand\s+new|new|used)\s+)?)(\d{2}-0[1-5])(?=\s+(?:[a-z]{2,}|(?:19|20)\d{2})(?![a-z]))"
+                             r"(?!\s+(?:hk|hkd|usdt?|eur|aed|arriv\w*|full|used|new)(?![a-z]))", re.I)
+
+
+def _name_bare_rm_references(text: str) -> str:
+    """Put 'RM' in front of a bare RM reference that starts a priced line of a message naming Richard Mille. Unread,
+    the line was no watch line and its price, year and condition became an offer of the RM named elsewhere in the
+    message (Jan 2 audit: five RM67-02 Italy offers from one list, three with the prices of other watches)."""
+    if not _RM_NAMED_RE.search(text):
+        return text
+    return "\n".join(_RM_BARE_REF_RE.sub(r"\1RM\2", line) if _line_has_price(line) else line for line in text.split("\n"))
+
+
 def _clean_message(content: str) -> str:
     """Line-wise ws_quality.normalize.clean: invisible characters, hyphen look-alikes, full-width forms,
     apostrophe/space thousands separators (1'480'000), '11.300,-' and '74,500/-' endings; Omega
@@ -777,6 +793,7 @@ def _clean_message(content: str) -> str:
     text = _BAGUETTE_TYPO_RE.sub("baguette", text)   # "baquette": the catalogue aliases spell it "baguette"
     # "<reference>vixi", "vixijub": the catalogue spells the VI/IX dial "VIIX"
     text = _VIXI_RE.sub(lambda m: "viix" + (" " + (m.group(1) or m.group(2)) if (m.group(1) or m.group(2)) else ""), text)
+    text = _name_bare_rm_references(text)
     return _OMEGA_UNDOTTED_RE.sub(lambda m: ".".join(m.groups()), text)
 
 
