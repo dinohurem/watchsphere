@@ -68,8 +68,9 @@ def _refs_in(line: str) -> bool:
     return any(not _YEARLIKE.match(m.group(0)) for m in _refs(line))
 
 
-def parse_wtb_line(line: str, message: str = "", sender_country: Optional[str] = None, reference: Optional[str] = None, current_year: int = 2026) -> Dict[str, Any]:
-    """Fields of one buy request. `message` is the whole post: condition / year / set statements in a header apply to every line."""
+def parse_wtb_line(line: str, message: str = "", sender_country: Optional[str] = None, reference: Optional[str] = None, current_year: int = 2026, current_month: int = 12) -> Dict[str, Any]:
+    """Fields of one buy request. `message` is the whole post: condition / year / set statements in a header apply to every line.
+    `current_year` / `current_month`: when it was posted; a month without a year ("N11") is the last one before that."""
     l = clean(line)
     if message:
         from .classify import _refs
@@ -99,12 +100,15 @@ def parse_wtb_line(line: str, message: str = "", sender_country: Optional[str] =
         first = hdr       # only the header lines, not other watches' lines
         condition = cond(first)
 
+    def month_year(month: int) -> int:
+        return current_year if month <= current_month else current_year - 1
+
     year_from = year_to = month_from = None
     any_year = bool(re.search(r"\bany\s+year\b", l + " " + hdr, re.I))
     if mc:
         month_from = int(mc.group(2))
         yy = mc.group(4)
-        year_from = (2000 + int(yy)) if yy else current_year
+        year_from = (2000 + int(yy)) if yy else month_year(month_from)
     m = _MONTH_PLUS.search(l)
     if m:
         month_from, year_from = int(m.group(1)), int(m.group(2))
@@ -150,7 +154,7 @@ def parse_wtb_line(line: str, message: str = "", sender_country: Optional[str] =
         hy = [y for y in hy if 2000 <= y <= current_year + 1]
         if hm:
             month_from = int(hm.group(2))
-            year_from = (2000 + int(hm.group(4))) if hm.group(4) else (max(hy) if hy else current_year)
+            year_from = (2000 + int(hm.group(4))) if hm.group(4) else (max(hy) if hy else month_year(month_from))
         elif hy:
             year_from = min(hy)
             year_to = max(hy) if len(set(hy)) > 1 else None

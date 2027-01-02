@@ -726,7 +726,9 @@ Rules:
 6. Pure 4-digit year -> returns the year as-is (e.g., `"2025"`, NOT `"01/25"`)
 7. Pure 2-digit number -> interpreted as year, returns `"20XX"` (e.g., `"19"` -> `"2019"`)
 
-**WTB "+" suffix**: When mode is "WTB", a `+` is appended to all results: `"02/26+"`, `"2025+"`.
+**WTB "+" suffix**: When mode is "WTB", a `+` is appended to all results: `"02/26+"`, `"2025+"`. A date in the header of a
+request applies to every line below it. A month without a year there follows rule 2 too: `Looking for N1 new` posted in
+January 2027 is `01/27+`, `N11` is `11/26+` (Jan 2 audit: the year was fixed to 2026).
 
 **No fabrication when absent**: When a stock-list line contains no date/year tokens at all, `Monat/Jahr` is left empty. The message timestamp is **never** used to synthesize a warranty date — that would hallucinate `04/26` onto every dateless line in an April 2026 export. Same behavior for both WTS and WTB.
 
