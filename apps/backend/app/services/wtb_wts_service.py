@@ -4955,7 +4955,8 @@ def _fill_fields(row: dict, scope: str, ctx: dict, watch: Optional[dict], *, lin
         # A buy request has a price only when the dealer states a target; no fallback to a bare number
         # (that is how "Looking for 126518 black" became HKD 126,518).
         wtb = parse_wtb_line(_normalize_price_text(scope), ctx.get("content") or "", ctx["sender_country"],
-                             reference=(watch or {}).get("reference"))
+                             reference=(watch or {}).get("reference"),
+                             current_year=ctx["ref_year"], current_month=ctx["ref_month"])
         price, currency = _fmt_amount(wtb["price"]), (wtb["currency"] if wtb["price"] else None)
         rule_reason = None
         _apply_wtb_fields(row, wtb)

@@ -90,8 +90,9 @@ _ANY_YEAR4 = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)(?![.,]\d{3}(?!\d))(?!\.[
 _YY_NMONTH = re.compile(r"(?<![0-9A-Za-z.,/\-])(2[3-7])[nNwW](1[0-2]|0?[1-9])(?![0-9A-Za-z])")
 _YEAR_APOS = re.compile(r"['’](\d{2})(?!\d)")
 # the year part must not be a price: "N6 / 84k N5" is two offers, not June 1984
-# ("black,N7/26": a comma may stand in front of the N, not in front of a bare number)
-_MONTH_YEAR = re.compile(r"(?:(?<![\w/.])[nNwW]\s*|(?<![\w/.,]))(1[0-2]|0?[1-9])\s*/\s*(\d{4}|\d{2})(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
+# ("black,N7/26": a comma may stand in front of the N, not in front of a bare number; "邁凱倫N10/26": so may a
+# Chinese word)
+_MONTH_YEAR = re.compile(r"(?:(?<![A-Za-z0-9_/.])[nNwW]\s*|(?<![\w/.,]))(1[0-2]|0?[1-9])\s*/\s*(\d{4}|\d{2})(?![\d/])(?!\s*[kKmM](?![a-zA-Z]))")
 _NMONTH = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d/])(?![A-Za-z]{1,4}\d{3})")
 _PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
 _LINKS = re.compile(r"^\s*-?\s*links?\b", re.I)
@@ -422,6 +423,9 @@ def check_year(order: dict, text: str, lines: list[str]) -> list[dict]:
         # no year in the text: the generator read the warranty card on the dealer's photo
         if order.get("date_from_photo"):
             return []
+        # a request takes its year from the header of the message ("need new 2026+"), the stored text is only its line
+        if str(order.get("order_type") or "").lower() == "buy" and order.get("year_raw"):
+            return []
         # no explicit year: N-month (new in month X) or a brand-new piece means this/last year
         ref = _ref_year(order)
         if has_n_month(text) and year in (ref, ref - 1):
@@ -698,8 +702,9 @@ _MONTHS = {m: n for n, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun",
 _YEAR_SLASH_MONTH = re.compile(r"(?<![\d.,/])(?:19|20)\d{2}\s*[/.\-]\s*(1[0-2]|0?[1-9])(?![\d/]|[.,]\d)(?!\s*[kKmM](?![a-zA-Z]))")
 
 
-# "W10/W11", "N1/N10" (alternatives), but not "N8/26" (month/year, read by _MONTH_YEAR) or "N6/84k", "/N12/ 1.86m" (month/price)
-_NMONTH_LIST = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d])(?![A-Za-z]{1,4}\d{3})(?!\s*/\s*\d{1,4}(?![\d]|[.,]\d|\s*[kKmM]))")
+# "W10/W11", "N1/N10" (alternatives), but not "N8/26" (month/year, read by _MONTH_YEAR) or "N6/84k", "/N12/ 1.86m" (month/price).
+# "N12/202y" is a year missing a digit: only the month counts
+_NMONTH_LIST = re.compile(r"(?<![A-Za-z0-9])[nNwW]\s*(1[0-2]|0?[1-9])(?![\d])(?![A-Za-z]{1,4}\d{3})(?!\s*/\s*(?:\d{1,2}|\d{4})(?![\d]|[.,]\d|\s*[kKmM]))")
 _MONTH_DASH_YEAR = re.compile(r"(?<![\d/.,-])(1[0-2]|0?[1-9])\s*-\s*(?:19|20)\d{2}(?!\d)")
 
 
@@ -894,7 +899,7 @@ def check_currency(order: dict, text: str, lines: list[str]) -> list[dict]:
 _LIKE_NEW = re.compile(r"(?:like|almost|nearly|as|looks?|99\s?%|98\s?%|95\s?%|mint)[\s-]*(?:new|brand\s*new)(?![A-Za-z])|\bnew\s*(?:condition|like|\d{2}\s?%)|\d{2}\s?%\s*_?new\b|\bnew\s*without\s*tags?", re.I)
 _NEW_WORD = re.compile(
     r"(?<![A-Za-z])(?:brand\s*new|bnib|unworn|nos|new)(?![A-Za-z])"
-    r"(?!\s*(?:york|paper|box|dial|strap|bracelet|card|style|model|version|gen|generation|batch|clasp|hands?|bezel|case|link|"
+    r"(?!\s*(?:york|paper|box|dial|strap|bracelet|card|style|model|version|gen|generation|batch|clasp|hands?|bezel|case|link|calibre|caliber|"
     r"papers|warranty|stock|arrival|arrive|price|list|dealer|buckle|band|rubber|movement|lug|serial|crown|face|edition|"
     r"design|release|launch|colou?r))", re.I)
 _USED_WORD = re.compile(r"(?<![A-Za-z])(?:used|pre[\s-]?owned|second[\s-]?hand|worn)(?![A-Za-z])|二手", re.I)
