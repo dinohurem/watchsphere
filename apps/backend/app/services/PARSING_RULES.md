@@ -246,6 +246,9 @@ Processing steps:
 5. Strip decorative characters: dashes, underscores, equals, asterisks
 6. Match against `BRAND_ALIASES`
 
+In a message that names Richard Mille, a priced line that starts with a bare RM reference (`58-01 2022 used 2.8m hkd`,
+`67-02 Alexis n11/2026 529k usdt`) is read as `RM58-01 ...` (Jan 2 audit: its price went to another RM of the list).
+
 A line that carries a reference is a watch line, never a header, also when the reference stands behind the
 condition (`JLC New Q1362510 - 2023 Full set`, `PP New 5269R ...`). This is checked before step 3 cuts the line.
 Taken for a header, the offer was lost from a list, and in a block its year, condition and remarks went to the
